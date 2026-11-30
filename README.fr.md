@@ -1,0 +1,108 @@
+<div align="center">
+
+<img src="docs/logo.png" alt="Logo de Thor Mirror" width="128">
+
+# Thor Mirror
+
+**Affiche et contrôle ta console Android depuis ton PC, en USB ou en Wi-Fi, avec le son.<br>Conçu pour l'AYN Thor, ses deux écrans compris.**
+
+[Télécharger](#télécharger) · [Fonctions](#fonctions) · [Utilisation](#utilisation) · [Problèmes](#problèmes-fréquents) · [English](README.md)
+
+</div>
+
+---
+
+Câble branché : l'image passe par l'**USB**, pour la meilleure qualité. Câble débranché : quelques secondes plus tard, elle revient en **Wi-Fi**, toute seule. Rebranché : retour en USB.
+
+Thor Mirror est une petite application Windows avec son propre menu. Elle affiche l'écran principal, l'écran du bas, ou **les deux à la fois, disposés comme sur l'AYN Thor**. Elle peut faire sortir le son de la console sur le PC et te laisse utiliser la souris et le clavier du PC sur la console. Rien n'est installé sur la console.
+
+> [!NOTE]
+> **Surtout testé sur l'AYN Thor** (Snapdragon 8 Gen 2, Android 13). Les autres consoles Android devraient marcher mais n'ont pas encore été testées : [raconte-nous](../../issues/new/choose).
+
+## Fonctions
+
+| | |
+|---|---|
+| 🔌 **USB d'abord, Wi-Fi quand on débranche** | Bascule toute seule en quelques secondes, dans les deux sens. Le Wi-Fi se configure pendant que le câble est branché. |
+| 🖥️ **Écran principal, du bas ou les deux** | Les deux écrans comme sur la console : celui du bas centré sous celui du haut. Ou côte à côte. |
+| 🔊 **Le son où tu veux** | Sur la console, sur le PC (la console se tait), ou les deux. |
+| 🖱️ **Contrôle depuis le PC** | Souris = toucher l'écran, clic droit = Retour, clic molette = Accueil, clavier = touches. |
+| 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un compteur affiche la fluidité. |
+| 🪟 **Application simple** | Un menu, puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
+
+## Télécharger
+
+1. Va dans [**Releases**](../../releases) et télécharge **`ThorMirror-…-windows.zip`**.
+2. Décompresse-le où tu veux. Tout est dedans : ni Python ni adb à installer.
+
+> [!TIP]
+> **« Windows a protégé votre ordinateur » ?** Thor Mirror n'est pas signé (un certificat est payant). Clique sur **Informations complémentaires** › **Exécuter quand même**. Tout le code source est dans ce dépôt.
+
+## Utilisation
+
+### La première fois
+
+1. Sur la console, active le **débogage USB** : *Paramètres › À propos* › appuie 7 fois sur *Numéro de build*, puis *Paramètres › Options pour les développeurs › Débogage USB*.
+2. Branche la console au PC avec un **câble USB de données**.
+3. Double-clique sur **`ThorMirror.exe`** et accepte la demande sur la console.
+4. Dans le menu, choisis l'**écran**, la **qualité**, le **son** et le **contrôle**, puis clique sur **Start**.
+
+### Pendant le miroir
+
+- **Bouge la souris** pour afficher les boutons : Menu, Écran, Qualité, Son, Contrôle, Plein écran, FPS.
+- **Débranche le câble** quand tu veux : l'image revient en Wi-Fi (PC et console sur le même réseau).
+- **`Échap`** revient au menu.
+
+### Touches
+
+| Touche | Action |
+|---|---|
+| `F11` / double-clic | Plein écran |
+| `Échap` | Quitter le plein écran, revenir au menu, ou fermer |
+| `B` | Écran principal › écran du bas › les deux |
+| `L` | Les deux écrans : superposés ou côte à côte |
+| `Q` · `1`–`4` | Qualité : suivante · Smooth / Balanced / Quality / Max |
+| `F` | Compteur d'images |
+| `H` / `F1` | Aide |
+
+Avec le **contrôle activé**, le clavier va à la console, sauf `F11` et `Échap`.
+
+### Son
+
+| Choix | Effet | Il faut |
+|---|---|---|
+| Console | Le son reste sur la console | — |
+| PC | Le son sort du PC, la console se tait | Android 11+ |
+| Both | Le son sort du PC et de la console | Android 13+ |
+
+Certaines applis interdisent la capture de leur son : elles restent muettes sur le PC.
+
+## Problèmes fréquents
+
+| Problème | Essaie |
+|---|---|
+| « Device not found » | Branche en USB avec un câble **de données** et accepte la demande de débogage sur la console. |
+| Rien en Wi-Fi | Après un redémarrage de la console, branche-la une fois en USB. Vérifie que les deux sont sur le même réseau. |
+| Image saccadée | Choisis *Smooth* ou *Balanced* et passe en USB. `F` affiche les images par seconde (peu sur un écran immobile : c'est normal). |
+| Pas de son sur le PC | Vérifie que `thor-mirror-server.jar` est à côté de `ThorMirror.exe`. Certaines applis bloquent la capture. |
+| Fenêtre trop grande ou floue | Supprime `settings.json` à côté de l'application. |
+| Autre chose | Ouvre une [issue](../../issues/new/choose) avec le fichier `thor_mirror.log` (à côté de l'application). |
+
+## Limites (version 0.6)
+
+- L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (court figement possible) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
+- Contrôle : un doigt (pas encore de pincement), touches du clavier ; pas encore de manette.
+
+Le [journal des versions](CHANGELOG.md) détaille les changements.
+
+## Crédits
+
+- Écrit par **Akizek**, avec l'aide d'une IA.
+- Une partie du programme de la console (`FakeContext.java`, `AudioCapture.java` : la capture du son) est adaptée de [scrcpy](https://github.com/Genymobile/scrcpy) de Genymobile et Romain Vimont, sous licence Apache 2.0 — voir [`licenses/scrcpy-Apache-2.0.txt`](licenses/scrcpy-Apache-2.0.txt). Tout le reste est le code de Thor Mirror.
+- Utilise PyAV, pygame, NumPy, python-sounddevice et **adb** de Google. Le paquet Windows inclut leurs licences.
+
+Projet indépendant, sans lien avec AYN, Google ou le projet scrcpy.
+
+## Licence
+
+[MIT](LICENSE) © Akizek

@@ -1,0 +1,26 @@
+Thor Mirror includes or uses the following software. Each keeps its own
+license. Thor Mirror is not affiliated with any of these projects.
+
+- adb, AdbWinApi.dll, AdbWinUsbApi.dll (Android SDK Platform Tools)
+  by Google. See licenses/platform-tools-NOTICE.txt.
+  https://developer.android.com/tools/releases/platform-tools
+
+- Python (PSF License) - https://www.python.org/
+- PyAV (BSD 3-Clause) - https://github.com/PyAV-Org/PyAV
+  PyAV ships FFmpeg libraries (LGPL) - https://ffmpeg.org/
+- pygame (LGPL 2.1) - https://www.pygame.org/
+  pygame ships SDL2 (zlib license) - https://www.libsdl.org/
+- NumPy (BSD 3-Clause) - https://numpy.org/
+- python-sounddevice (MIT) - https://github.com/spatialaudio/python-sounddevice
+  with PortAudio (MIT) - https://www.portaudio.com/
+- PyInstaller bootloader (GPL with an exception that allows
+  distributing programs built with it) - https://pyinstaller.org/
+
+The libraries above are kept as separate files in the "_internal"
+folder, so they can be replaced by other versions.
+
+thor-mirror-server.jar (the part that runs on the device) is Thor Mirror's
+own code, except for parts of the sound capture (a shell context and an
+audio policy) adapted from scrcpy by Genymobile and Romain Vimont, under
+the Apache License 2.0: see licenses/scrcpy-Apache-2.0.txt.
+https://github.com/Genymobile/scrcpy

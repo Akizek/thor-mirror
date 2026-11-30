@@ -1,0 +1,86 @@
+THOR MIRROR
+===========
+
+See your Android handheld's screen on your PC, over USB or Wi-Fi,
+with an automatic switch between the two. Mainly tested on the AYN Thor.
+
+FIRST TIME
+1. On the device: turn on USB debugging
+   (Settings > About > tap "Build number" 7 times,
+   then Settings > Developer options > USB debugging).
+2. Plug the device into the PC with a USB data cable.
+3. Double-click ThorMirror.exe and accept the prompt on the device.
+4. In the menu, choose the screen and the quality, then click Start.
+   While mirroring, move the mouse to show the buttons. Esc: back to the menu.
+
+AFTER THAT
+- Cable plugged in: the picture comes over USB (best quality).
+- Cable unplugged: it switches to Wi-Fi by itself
+  (the PC and the device must be on the same Wi-Fi network).
+- After the device restarts, plug it in by USB once to turn Wi-Fi back on.
+
+AYN THOR BOTTOM SCREEN
+- Double-click "ThorMirror - bottom screen.bat", or press B in the window.
+- Both screens at once: "ThorMirror - both screens.bat"
+  (B: main / bottom / both, L: stacked / side by side).
+
+SOUND AND CONTROL
+- Sound: Console / PC (the console is silent) / Both (Android 13+).
+- Control on: mouse = touch, right click = Back, middle click = Home,
+  keyboard = keys of the console. F11 and Esc stay with Thor Mirror.
+- Keep thor-mirror-server.jar next to ThorMirror.exe.
+
+KEYS
+- Q or 1-4  quality: Smooth / Balanced / Quality / Max
+- F          frame rate counter
+- H          help
+- B          main screen / bottom screen / both screens
+- L          both screens: stacked / side by side
+- F11        full screen (or double click)
+- Esc        leave full screen, or quit
+
+WINDOWS SAID "Windows protected your PC"?
+Thor Mirror is not signed (signing costs money). Click "More info",
+then "Run anyway". The source code is public on GitHub.
+
+PROBLEMS
+Choppy picture: press 1 (Smooth) or 2 (Balanced), and use USB.
+Window too big: delete settings.json in this folder.
+A log is written to thor_mirror.log in this folder.
+Keep adb.exe, AdbWinApi.dll and AdbWinUsbApi.dll next to ThorMirror.exe.
+
+--------------------------------------------------------------------
+
+EN FRANCAIS
+
+PREMIERE FOIS
+1. Sur la console : active le debogage USB
+   (Parametres > A propos > appuyer 7 fois sur "Numero de build",
+   puis Options pour les developpeurs > Debogage USB).
+2. Branche la console au PC avec un cable USB de donnees.
+3. Double-clique sur ThorMirror.exe et accepte la demande sur la console.
+4. Dans le menu, choisis l'ecran et la qualite, puis clique sur Start.
+   Pendant le miroir, bouge la souris pour les boutons. Echap : retour au menu.
+
+ENSUITE
+- Cable branche : image en USB (meilleure qualite).
+- Cable debranche : bascule toute seule en Wi-Fi
+  (PC et console sur le meme reseau Wi-Fi).
+- Apres un redemarrage de la console, branche-la une fois en USB.
+
+SON ET CONTROLE
+- Son : Console / PC (la console se tait) / Both (les deux, Android 13+).
+- Controle active : souris = toucher, clic droit = Retour,
+  clic molette = Accueil, clavier = touches de la console.
+
+QUALITE
+- Q ou 1-4 : Fluide / Equilibre / Qualite / Max. F : images par seconde. H : aide.
+- Image saccadee : touche 1 ou 2, et USB si possible.
+- Fenetre trop grande : supprime settings.json dans ce dossier.
+
+ECRAN DU BAS DE L'AYN THOR
+- Double-clique sur "ThorMirror - bottom screen.bat", ou appuie sur B.
+- Les deux ecrans : "ThorMirror - both screens.bat" (L : dessus / cote a cote).
+
+"Windows a protege votre ordinateur" ?
+Clique sur "Informations complementaires" puis "Executer quand meme".

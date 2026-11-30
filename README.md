@@ -1,0 +1,173 @@
+<div align="center">
+
+<img src="docs/logo.png" alt="Thor Mirror logo" width="128">
+
+# Thor Mirror
+
+**See and control your Android handheld from your PC — over USB or Wi-Fi, with sound.<br>Made for the AYN Thor, both screens included.**
+
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
+![Device: Android 11+](https://img.shields.io/badge/device-Android%2011%2B-3DDC84)
+![Made for the AYN Thor](https://img.shields.io/badge/made%20for-AYN%20Thor-ECB034)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+
+[Download](#download) · [Features](#features) · [How to use](#how-to-use) · [Troubleshooting](#troubleshooting) · [Français](README.fr.md)
+
+</div>
+
+---
+
+Plug the cable in: the picture comes over **USB**, for the best quality. Unplug it: a few seconds later it is back over **Wi-Fi**, by itself. Plug it back in: back to USB.
+
+Thor Mirror is a small Windows app with its own menu. It shows the main screen, the bottom screen, or **both at once, laid out like the AYN Thor**. It can play the console's sound on the PC and lets you use the PC's mouse and keyboard on the console. Nothing is installed on the console.
+
+> [!NOTE]
+> **Mainly tested on the AYN Thor** (Snapdragon 8 Gen 2, Android 13). Other Android devices should work but are not tested yet: [tell us how it goes](../../issues/new/choose).
+
+<!--
+Screenshots: add your own pictures to docs/screenshots/ (use a plain wallpaper,
+not copyrighted art), then remove this comment block:
+
+<p align="center">
+  <img src="docs/screenshots/menu.png" width="45%" alt="The menu">
+  <img src="docs/screenshots/both-screens.png" width="45%" alt="Both screens">
+</p>
+-->
+
+## Features
+
+| | |
+|---|---|
+| 🔌 **USB first, Wi-Fi when unplugged** | Switches by itself in a few seconds, both ways. Wi-Fi is set up for you while the cable is in. |
+| 🖥️ **Main, bottom or both screens** | Both screens drawn like the device: the bottom screen centered under the top one. Or side by side. |
+| 🔊 **Sound where you want it** | On the console, on the PC (the console goes silent), or on both. |
+| 🖱️ **Control from the PC** | Mouse = touch on the screen under it, right click = Back, middle click = Home, keyboard = keys. |
+| 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A frame counter shows the fluidity. |
+| 🪟 **Simple app** | A menu, then buttons over the picture when you move the mouse. Fits screens with Windows scaling. Remembers your choices. |
+
+## Download
+
+1. Go to [**Releases**](../../releases) and download **`ThorMirror-…-windows.zip`**.
+2. Unzip it anywhere. Everything needed is inside: no Python, no adb to install.
+
+> [!TIP]
+> **"Windows protected your PC"?** Thor Mirror is not code-signed (a certificate is paid). Click **More info** › **Run anyway**. All the source code is in this repository.
+
+## How to use
+
+### First time
+
+1. On the console, turn on **USB debugging**: *Settings › About* › tap *Build number* 7 times, then *Settings › Developer options › USB debugging*.
+2. Plug the console into the PC with a **USB data cable**.
+3. Double-click **`ThorMirror.exe`** and accept the prompt on the console.
+4. In the menu, choose the **screen**, **quality**, **sound** and **control**, then click **Start**.
+
+### While mirroring
+
+- **Move the mouse** to show the buttons: Menu, Screen, Quality, Sound, Control, Full screen, FPS.
+- **Unplug the cable** whenever you like: the picture comes back over Wi-Fi (the PC and the console must be on the same network).
+- **`Esc`** goes back to the menu.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| `F11` / double click | Full screen |
+| `Esc` | Leave full screen, back to the menu, or quit |
+| `B` | Main screen › bottom screen › both screens |
+| `L` | Both screens: stacked or side by side |
+| `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
+| `F` | Frame counter |
+| `H` / `F1` | Help |
+
+With **Control: on**, the keyboard goes to the console, except `F11` and `Esc`.
+
+### Quality presets
+
+| Preset | USB | Wi-Fi | Best for |
+|---|---|---|---|
+| Smooth | 6 Mbit/s | 3 Mbit/s | Weak Wi-Fi, most fluid |
+| Balanced *(default)* | 16 Mbit/s | 8 Mbit/s | Everyday use |
+| Quality | 30 Mbit/s | 14 Mbit/s | A sharp picture |
+| Max | 50 Mbit/s | 24 Mbit/s | USB and a fast PC |
+
+The picture is always recorded at the screen's own size. With both screens, the bitrate is shared (60 % top, 40 % bottom).
+
+### Sound
+
+| Choice | What happens | Needs |
+|---|---|---|
+| Console | The sound stays on the console | — |
+| PC | The sound plays on the PC, the console is silent | Android 11+ |
+| Both | The sound plays on the PC and on the console | Android 13+ |
+
+Some apps forbid capturing their sound: they stay silent on the PC.
+
+## Troubleshooting
+
+| Problem | Try |
+|---|---|
+| "Device not found" | Plug it in by USB with a **data** cable and accept the USB debugging prompt on the console. |
+| Nothing over Wi-Fi | After the console restarts, plug it in by USB once. Check that both are on the same network. |
+| Choppy picture | Choose *Smooth* or *Balanced* and use USB. Press `F` to see the frame rate (it is low on a still screen: that is normal). |
+| No sound on the PC | Check that `thor-mirror-server.jar` is next to `ThorMirror.exe`. Some apps block sound capture. |
+| Window too big or blurry | Delete `settings.json` next to the app. |
+| Anything else | Open an [issue](../../issues/new/choose) and attach `thor_mirror.log` (next to the app). |
+
+## Command-line options
+
+Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › Target*).
+
+| Option | What it does |
+|---|---|
+| `--screen main\|bottom\|both` | Screen to show |
+| `--layout stacked\|side` | Layout of both screens |
+| `--quality smooth\|balanced\|quality\|max` | Quality preset |
+| `--sound console\|pc\|both` | Where the sound plays |
+| `--control on\|off` | Control from the PC |
+| `--start` | Start right away, without the menu |
+| `--usb-bitrate 30M` · `--wifi-bitrate 12M` | Override the preset's bitrate |
+| `--serial <serial>` · `--ip <ip>` · `--adb <path>` | Pick a device, its Wi-Fi IP, or adb |
+| `--list-screens` | List the console's screens |
+
+## Limits (version 0.6)
+
+- The picture comes from Android's own recorder: it restarts every 3 minutes (a short freeze is possible), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
+- Control: one finger (no pinch yet), keyboard keys; no gamepad yet.
+
+See the [changelog](CHANGELOG.md) for what changed in each version.
+
+## How it works
+
+```
+ Console (Android)                                   PC (Windows)
+ ┌───────────────────────────────┐   adb (USB/Wi-Fi)  ┌──────────────────────────┐
+ │ screenrecord  → H.264 video   │ ─────────────────▶ │ PyAV decodes, pygame     │
+ │ (one per screen)              │                    │ shows (one thread each)  │
+ │ thor-mirror-server.jar        │ ◀── touch, keys ── │ mouse + keyboard         │
+ │  · sound capture  → raw PCM   │ ── sound ────────▶ │ sounddevice plays        │
+ └───────────────────────────────┘                    └──────────────────────────┘
+```
+
+`thor-mirror-server.jar` is a small Java program sent to `/data/local/tmp` and started with `app_process` at each connection, with the rights of the adb shell. It stops when Thor Mirror closes.
+
+## Building from source
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). In short, on Windows:
+
+- `local-test.bat` — downloads a portable Python and adb into `tools/` and opens the app (nothing installed on Windows).
+- `build-server.bat` — builds `thor-mirror-server.jar` (downloads a portable JDK and Google's Android build tools the first time; you accept Google's license yourself).
+- `build.bat`, or the **Build the .exe** button — makes the Windows package.
+- GitHub Actions builds everything on each `v*` tag and publishes a Release.
+
+## Credits
+
+- Written by **Akizek**, with the help of an AI assistant.
+- Parts of the console program (`FakeContext.java`, `AudioCapture.java`: how the sound is captured) are adapted from [scrcpy](https://github.com/Genymobile/scrcpy) by Genymobile and Romain Vimont, under the Apache License 2.0 — see [`licenses/scrcpy-Apache-2.0.txt`](licenses/scrcpy-Apache-2.0.txt). Everything else is Thor Mirror's own code.
+- Built with [PyAV](https://github.com/PyAV-Org/PyAV), [pygame](https://www.pygame.org/), [NumPy](https://numpy.org/), [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) and Google's **adb**. The Windows package includes their notices (`THIRD-PARTY-NOTICES.txt`, `licenses/`).
+
+Thor Mirror is an independent project, not affiliated with or endorsed by AYN, Google or the scrcpy project.
+
+## License
+
+[MIT](LICENSE) © Akizek

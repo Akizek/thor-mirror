@@ -1,0 +1,51 @@
+name: Bug report
+description: Something does not work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report! Please attach `thor_mirror.log` (next to `ThorMirror.exe`): it is the most useful part.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you got. A screenshot helps.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Thor Mirror version
+      description: Shown in the menu, next to the title.
+      placeholder: "0.6.1"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Console and Android version
+      placeholder: "AYN Thor, Android 13"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options: ["USB", "Wi-Fi", "Both / when switching"]
+    validations:
+      required: true
+  - type: checkboxes
+    id: features
+    attributes:
+      label: Settings in use
+      options:
+        - label: Both screens
+        - label: Sound on the PC or both
+        - label: Control from the PC
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Drag `thor_mirror.log` here, or paste its last lines.
+      render: text

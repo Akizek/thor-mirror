@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F2BE4A"/>
+      <stop offset="1" stop-color="#D99A1E"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82C4"/>
+      <stop offset="1" stop-color="#1E4E86"/>
+    </linearGradient>
+  </defs>
+  <!-- background -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg)"/>
+  <!-- handheld body: two screens stacked, like a dual-screen console -->
+  <rect x="96" y="92" width="320" height="328" rx="40" fill="#1C1C22"/>
+  <!-- subtle shadow under the body -->
+  <!-- top screen -->
+  <rect x="120" y="116" width="272" height="153" rx="14" fill="url(#screen)"/>
+  <!-- hinge -->
+  <rect x="96" y="281" width="320" height="10" fill="#2E2E36"/>
+  <!-- bottom screen -->
+  <rect x="166" y="303" width="180" height="96" rx="12" fill="url(#screen)" opacity="0.92"/>
+  <!-- mirror: a reflection streak across the top screen -->
+  <path d="M150 255 L238 128 L278 128 L190 255 Z" fill="#FFFFFF" opacity="0.28"/>
+  <path d="M205 255 L293 128 L310 128 L222 255 Z" fill="#FFFFFF" opacity="0.18"/>
+</svg>

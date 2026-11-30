@@ -1,0 +1,97 @@
+# Builds ThorMirror.exe on a Windows machine of GitHub.
+# - Every push of a tag such as v0.1.0: builds and publishes a Release
+#   with the ready-to-use zip.
+# - "Run workflow" in the Actions tab: builds the zip as a download
+#   (Actions > the run > Artifacts), without publishing anything.
+name: Build Windows exe
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the Python packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build ThorMirror.exe
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name ThorMirror
+          --collect-binaries av --collect-submodules av --collect-data _sounddevice_data
+          --icon docs/icon.ico --add-data "docs/icon-64.png;docs"
+          thor_mirror.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build the console part (thor-mirror-server.jar)
+        shell: pwsh
+        run: |
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          $bt = Get-ChildItem "$sdk\build-tools" | Sort-Object { [version]($_.Name -replace '-.*','') } | Select-Object -Last 1
+          $plat = Get-ChildItem "$sdk\platforms" | Where-Object { $_.Name -match '^android-\d+$' } |
+                  Sort-Object { [int]($_.Name -replace 'android-','') } | Select-Object -Last 1
+          $androidJar = Join-Path $plat.FullName "android.jar"
+          Write-Host "Using $($bt.Name) and $($plat.Name)"
+          New-Item -ItemType Directory -Force build-server/classes, build-server/dex | Out-Null
+          $sources = Get-ChildItem -Recurse server/src -Filter *.java | ForEach-Object { $_.FullName }
+          javac -source 8 -target 8 -Xlint:-options -encoding UTF-8 -bootclasspath $androidJar -d build-server/classes $sources
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          jar cf build-server/classes.jar -C build-server/classes .
+          & (Join-Path $bt.FullName "d8.bat") --min-api 30 --lib $androidJar --output build-server/dex build-server/classes.jar
+          if (-not (Test-Path build-server/dex/classes.dex)) { exit 1 }
+          jar cf thor-mirror-server.jar -C build-server/dex classes.dex
+
+      - name: Download adb (Android SDK Platform Tools)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile pt.zip
+          Expand-Archive pt.zip -DestinationPath pt
+
+      - name: Make the zip
+        shell: pwsh
+        run: |
+          $name = "ThorMirror-${{ github.ref_name }}-windows"
+          $out = "package/ThorMirror"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item -Recurse dist/ThorMirror/* $out/
+          Copy-Item pt/platform-tools/adb.exe, pt/platform-tools/AdbWinApi.dll, pt/platform-tools/AdbWinUsbApi.dll $out/
+          Copy-Item thor-mirror-server.jar $out/
+          Copy-Item release/* $out/
+          New-Item -ItemType Directory -Force "$out/licenses" | Out-Null
+          Copy-Item LICENSE "$out/licenses/ThorMirror-LICENSE.txt"
+          Copy-Item licenses/* "$out/licenses/"
+          if (Test-Path pt/platform-tools/NOTICE.txt) {
+            Copy-Item pt/platform-tools/NOTICE.txt "$out/licenses/platform-tools-NOTICE.txt"
+          }
+          Compress-Archive -Path $out -DestinationPath "$name.zip"
+          "ZIP_NAME=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Keep the zip as a download of this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThorMirror-windows
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Publish the Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}
+          generate_release_notes: true

@@ -1,0 +1,33 @@
+name: Device report
+description: Tell us how Thor Mirror runs on your console (even if all is fine).
+labels: ["device report"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Console, chip and Android version
+      placeholder: "Retroid Pocket 5, Snapdragon 865, Android 13"
+    validations:
+      required: true
+  - type: dropdown
+    id: picture
+    attributes:
+      label: Picture
+      options: ["Works well", "Works with problems", "Does not work"]
+    validations:
+      required: true
+  - type: dropdown
+    id: sound
+    attributes:
+      label: Sound on the PC
+      options: ["Works", "Does not work", "Not tried"]
+  - type: dropdown
+    id: control
+    attributes:
+      label: Control from the PC
+      options: ["Works", "Does not work", "Not tried"]
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Frame rate (press F), problems, anything useful. Attach `thor_mirror.log` if something fails.

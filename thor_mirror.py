@@ -1,0 +1,1924 @@
+#!/usr/bin/env python3
+"""
+Thor Mirror - home-made screen mirroring for Android handhelds.
+
+Shows the screen of an Android device on a Windows (or Linux/macOS) PC,
+over USB or Wi-Fi, and switches between the two by itself:
+USB when the cable is plugged in (best picture), Wi-Fi when it is not.
+
+How it works:
+  * On the device, Android's own "screenrecord" tool encodes the screen
+    to H.264 with the hardware encoder, and adb sends the stream to the PC.
+  * On the PC, PyAV decodes the stream in a background thread per screen,
+    and pygame shows the newest picture.
+
+Made for the AYN Thor (dual screen): main screen, bottom screen, or both.
+Opens on a menu (screen, quality, Start); buttons appear over the picture
+when the mouse moves.
+
+License: MIT. Written with the help of an AI assistant.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+APP = "Thor Mirror"
+VERSION = "0.6.1"
+
+# Folder of the program: next to ThorMirror.exe, or next to this script.
+FROZEN = getattr(sys, "frozen", False)
+HERE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+IP_FILE = os.path.join(HERE, "device_ip.txt")
+LOG_FILE = os.path.join(HERE, "thor_mirror.log")
+SETTINGS_FILE = os.path.join(HERE, "settings.json")
+# Files bundled inside the .exe (the window icon) live in PyInstaller's folder.
+BUNDLE = getattr(sys, "_MEIPASS", HERE)
+
+
+def message(text, error=False):
+    """Shows a message: in a Windows dialog for the .exe, else in the console."""
+    print(text, flush=True)
+    if os.name == "nt" and (FROZEN or sys.stdout is None):
+        try:
+            import ctypes
+            flags = 0x10 if error else 0x40   # MB_ICONERROR / MB_ICONINFORMATION
+            ctypes.windll.user32.MessageBoxW(None, text, APP, flags)
+        except Exception:
+            pass
+    elif error and sys.stdin and sys.stdin.isatty():
+        input("Press Enter to close...")
+
+
+try:
+    import av
+    import numpy as np
+    import pygame
+except ImportError as exc:
+    message(f"A Python package is missing ({exc.name}).\n"
+            "Install them with:  python -m pip install -r requirements.txt", error=True)
+    sys.exit(1)
+
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+WIFI_PORT = 5555
+# screenrecord stops by itself after this many seconds (Android's limit);
+# the stream is started again right away.
+TIME_LIMIT = 180
+
+# Quality presets: (label, picture scale, Mbit/s over USB, Mbit/s over Wi-Fi)
+# The picture is always recorded at the screen's own size: asking Android's
+# recorder for a smaller size shrinks the picture inside black borders on
+# some devices (seen on the AYN Thor). The presets change the bitrate.
+QUALITIES = {
+    "smooth":   ("Smooth",   1.0,  6,  3),
+    "balanced": ("Balanced", 1.0, 16,  8),
+    "quality":  ("Quality",  1.0, 30, 14),
+    "max":      ("Max",      1.0, 50, 24),
+}
+QUALITY_ORDER = ["smooth", "balanced", "quality", "max"]
+
+SCREEN_MODES = ("main", "bottom", "both")
+SOUND_MODES = ("console", "pc", "both")
+SOUND_NAMES = {"console": "console", "pc": "PC", "both": "console + PC"}
+SCREEN_NAMES = {"main": "main screen", "bottom": "bottom screen", "both": "both screens"}
+
+
+# ---------------------------------------------------------------- adb ---
+
+def find_adb():
+    """adb.exe: ADB env var, next to this program, PATH, then usual folders."""
+    exe = "adb.exe" if os.name == "nt" else "adb"
+    env = os.environ.get("ADB")
+    if env and os.path.isfile(env):
+        return env
+    local = os.path.join(HERE, exe)
+    if os.path.isfile(local):
+        return local
+    found = shutil.which("adb")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    patterns = [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Android", "Sdk", "platform-tools", exe),
+        os.path.join(home, "Downloads", "platform-tools*", exe),
+        os.path.join(home, "Downloads", "platform-tools*", "platform-tools", exe),
+        os.path.join(home, "Desktop", "platform-tools*", exe),
+        os.path.join("C:\\", "platform-tools*", exe),
+        os.path.join("C:\\", "adb*", exe),
+        os.path.join(home, "Downloads", "scrcpy*", exe),
+        os.path.join(home, "Downloads", "scrcpy*", "scrcpy*", exe),
+    ]
+    for pattern in patterns:
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[-1]
+    return None
+
+
+ADB = None
+
+
+def adb(*args, timeout=10):
+    """Runs adb and returns its output (stdout + stderr), or '' on error."""
+    try:
+        res = subprocess.run([ADB, *args], capture_output=True, text=True,
+                             timeout=timeout, creationflags=NO_WINDOW,
+                             encoding="utf-8", errors="replace")
+        return (res.stdout or "") + (res.stderr or "")
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
+def list_devices():
+    """[(serial, state)] from 'adb devices'."""
+    out = adb("devices", timeout=5)
+    devices = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def is_network_serial(serial):
+    return ":" in serial or "_adb-tls" in serial
+
+
+def find_usb(wanted=None):
+    """Serial of a device connected by USB and ready, or None."""
+    for serial, state in list_devices():
+        if state != "device" or is_network_serial(serial):
+            continue
+        if wanted and serial != wanted:
+            continue
+        return serial
+    return None
+
+
+def read_wifi_ip(serial):
+    out = adb("-s", serial, "shell", "ip -f inet addr show wlan0")
+    match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/", out)
+    return match.group(1) if match else None
+
+
+def load_ip():
+    try:
+        with open(IP_FILE, encoding="ascii") as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+def save_ip(ip):
+    try:
+        with open(IP_FILE, "w", encoding="ascii") as fh:
+            fh.write(ip)
+    except OSError:
+        pass
+
+
+def prepare_usb(serial, fixed_ip=None):
+    """Saves the Wi-Fi IP and turns on adb over Wi-Fi, for the later switch."""
+    ip = fixed_ip or read_wifi_ip(serial)
+    if ip:
+        save_ip(ip)
+    port = adb("-s", serial, "shell", "getprop service.adb.tcp.port").strip()
+    if port != str(WIFI_PORT):
+        log(f"Turning on adb over Wi-Fi (port {WIFI_PORT})...")
+        adb("-s", serial, "tcpip", str(WIFI_PORT))
+        time.sleep(2)
+        adb("-s", serial, "wait-for-device", timeout=15)
+    return ip
+
+
+def connect_wifi(fixed_ip=None):
+    """Connects over Wi-Fi. Returns the adb serial (ip:port), or None."""
+    ip = fixed_ip or load_ip()
+    if ip:
+        target = f"{ip}:{WIFI_PORT}"
+        adb("disconnect", target, timeout=5)
+        if "connected to" in adb("connect", target, timeout=8):
+            if adb("-s", target, "get-state", timeout=5).strip() == "device":
+                return target
+    # Fallback: Android 11+ wireless debugging, device paired before
+    for line in adb("mdns", "services", timeout=8).splitlines():
+        if "_adb-tls-connect" in line:
+            target = line.split()[-1]
+            if "connected to" in adb("connect", target, timeout=8):
+                return target
+    return None
+
+
+def list_screens(serial):
+    """Physical screens: [(id, description)], main screen first."""
+    out = adb("-s", serial, "shell", "dumpsys SurfaceFlinger --display-id")
+    screens = []
+    for line in out.splitlines():
+        match = re.match(r"Display (\d+) (.*)", line.strip())
+        if match:
+            screens.append((match.group(1), match.group(2)))
+    return screens
+
+
+def screen_sizes(serial):
+    """{physical id: (width, height)} read from 'dumpsys display'."""
+    out = adb("-s", serial, "shell", "dumpsys display")
+    sizes = {}
+    for match in re.finditer(r'uniqueId="local:(\d+)", (\d+) x (\d+)', out):
+        sizes.setdefault(match.group(1), (int(match.group(2)), int(match.group(3))))
+    return sizes
+
+
+def screen_plan(serial, choice):
+    """What to record for a choice: [(name, id for screenrecord, (w, h) or None)].
+    The main screen is recorded without an id (Android's default screen)."""
+    screens = list_screens(serial)
+    sizes = screen_sizes(serial)
+    main_id = screens[0][0] if screens else None
+    bottom_id = screens[1][0] if len(screens) >= 2 else None
+
+    def entry(name, record_id, physical_id):
+        return (name, record_id, sizes.get(physical_id) if physical_id else None)
+
+    if choice == "both":
+        if bottom_id is None:
+            log("No second screen found: showing the main screen.")
+            return [entry("main", None, main_id)]
+        return [entry("main", None, main_id), entry("bottom", bottom_id, bottom_id)]
+    if choice == "bottom":
+        if bottom_id is None:
+            log("No second screen found: showing the main screen.")
+            return [entry("main", None, main_id)]
+        return [entry("bottom", bottom_id, bottom_id)]
+    if choice == "main":
+        return [entry("main", None, main_id)]
+    return [entry(choice, choice, choice)]   # a screen id given by the user
+
+
+def encode_size(native, scale):
+    """Size to ask the encoder for: the screen's size times 'scale',
+    rounded to multiples of 8 (what video encoders like).
+    None = the screen's own size."""
+    if not native or scale >= 0.999:
+        return None
+    w = max(160, round(native[0] * scale / 8) * 8)
+    h = max(160, round(native[1] * scale / 8) * 8)
+    return f"{w}x{h}"
+
+
+# ------------------------------------------------------------- stream ---
+
+def new_decoder():
+    codec = av.CodecContext.create("h264", "r")
+    # Lower latency: no frame threading, frames out as soon as decoded.
+    for attr, value in (("thread_type", "SLICE"), ("thread_count", 2)):
+        try:
+            setattr(codec, attr, value)
+        except Exception:
+            pass
+    try:
+        codec.flags |= av.codec.context.Flags.low_delay
+    except Exception:
+        try:
+            codec.options = {"flags": "low_delay"}
+        except Exception:
+            pass
+    return codec
+
+
+def to_rgb(frame, w, h):
+    """Frame -> RGB array of size w x h (fast scaling when possible)."""
+    try:
+        rgb = frame.to_ndarray(format="rgb24", width=w, height=h,
+                               interpolation="FAST_BILINEAR")
+    except Exception:
+        rgb = frame.to_ndarray(format="rgb24", width=w, height=h)
+    return np.ascontiguousarray(rgb)
+
+
+class Stream:
+    """One screenrecord run for one screen. A background thread reads the
+    H.264 bytes, decodes them and prepares the newest picture at the size
+    the window asks for; the main thread only has to show it."""
+
+    def __init__(self, serial, bitrate, size, screen_id, name):
+        cmd = [ADB, "-s", serial, "exec-out", "screenrecord",
+               "--output-format=h264", f"--bit-rate={bitrate}",
+               f"--time-limit={TIME_LIMIT}"]
+        if size:
+            cmd.append(f"--size={size}")
+        if screen_id:
+            cmd += ["--display-id", screen_id]
+        cmd.append("-")
+        self.name = name
+        self.started = time.monotonic()
+        self.errors = []
+        self.alive = True
+        self.target = None          # (w, h) wanted by the window
+        self.latest = None          # (number, rgb array, (w, h))
+        self.last_frame = None      # newest decoded frame, for resizes
+        self.source_size = None
+        self.decoded = 0            # frames decoded, for the FPS counter
+        self.broken = False
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, bufsize=0,
+                                     creationflags=NO_WINDOW)
+        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._read_errors, daemon=True).start()
+
+    def _run(self):
+        decoder = new_decoder()
+        number = 0
+        try:
+            while True:
+                data = self.proc.stdout.read(65536)
+                if not data:
+                    break
+                newest = None
+                try:
+                    for packet in decoder.parse(data):
+                        for frame in decoder.decode(packet):
+                            newest = frame
+                            self.decoded += 1
+                except av.error.InvalidDataError:
+                    continue
+                if newest is None:
+                    continue
+                self.last_frame = newest
+                self.source_size = (newest.width, newest.height)
+                w, h = self.target or self.source_size
+                number += 1
+                self.latest = (number, to_rgb(newest, w, h), (w, h))
+        except (OSError, ValueError):
+            pass
+        except Exception as exc:
+            log(f"Decoder error ({self.name}): {exc}")
+            self.broken = True
+        finally:
+            self.alive = False
+
+    def _read_errors(self):
+        try:
+            for raw in self.proc.stderr:
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    self.errors.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def lifetime(self):
+        return time.monotonic() - self.started
+
+    def stop(self):
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+
+class View:
+    """One screen on the PC side: its stream and the picture shown."""
+
+    def __init__(self, name):
+        self.name = name
+        self.stream = None
+        self.shown = 0              # number of the picture shown
+        self.surface = None
+        self.rgb = None             # keeps the array alive for the surface
+
+    def close(self):
+        if self.stream:
+            self.stream.stop()
+        self.stream = None
+
+    def has_picture(self):
+        return self.surface is not None
+
+    def update(self, box_size):
+        """Takes the newest picture from the stream. True when it changed."""
+        stream = self.stream
+        if not stream:
+            return False
+        stream.target = box_size
+        latest = stream.latest
+        changed = False
+        if latest and latest[0] != self.shown:
+            number, rgb, size = latest
+            self.rgb = rgb
+            self.surface = pygame.image.frombuffer(rgb, size, "RGB")
+            self.shown = number
+            changed = True
+        # The window was resized and the screen did not change since:
+        # convert the last frame again at the new size.
+        if self.surface is not None and self.surface.get_size() != box_size \
+                and stream.last_frame is not None:
+            self.rgb = to_rgb(stream.last_frame, *box_size)
+            self.surface = pygame.image.frombuffer(self.rgb, box_size, "RGB")
+            changed = True
+        return changed
+
+
+# ------------------------------------------------------------- helpers ---
+
+def log(text):
+    line = f"{time.strftime('[%Y-%m-%d %H:%M:%S]')} {text}"
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def parse_rate(text):
+    """'40M' -> 40000000, '800K' -> 800000, '20000000' -> 20000000."""
+    text = str(text).strip().upper()
+    factor = 1
+    if text.endswith("M"):
+        factor, text = 1_000_000, text[:-1]
+    elif text.endswith("K"):
+        factor, text = 1_000, text[:-1]
+    return int(float(text) * factor)
+
+
+def fit(src_w, src_h, win_w, win_h):
+    """Size and position of the picture in the window, keeping its shape."""
+    scale = min(win_w / src_w, win_h / src_h)
+    w = max(2, int(src_w * scale) // 2 * 2)
+    h = max(2, int(src_h * scale) // 2 * 2)
+    return w, h, (win_w - w) // 2, (win_h - h) // 2
+
+
+# Two screens drawn like the AYN Thor: the bottom screen has more pixels per
+# inch than the top one, so it is drawn a little smaller (0.88), centered
+# under the top screen, with a thin gap like the hinge.
+BOTTOM_SCALE = 0.88
+GAP = 0.025          # of the top screen's height
+
+
+def layout_boxes(sizes, win_w, win_h, layout):
+    """Places one or two pictures in the window: stacked like on the device
+    (top screen above bottom screen) or side by side."""
+    if len(sizes) == 1:
+        return [fit(sizes[0][0], sizes[0][1], win_w, win_h)]
+    (w1, h1), (w2, h2) = sizes[0], sizes[1]
+    w2, h2 = w2 * BOTTOM_SCALE, h2 * BOTTOM_SCALE
+    gap = h1 * GAP
+    if layout == "side":
+        canvas_w, canvas_h = w1 + gap + w2, max(h1, h2)
+    else:
+        canvas_w, canvas_h = max(w1, w2), h1 + gap + h2
+    cw, ch, cx, cy = fit(canvas_w, canvas_h, win_w, win_h)
+    scale = cw / canvas_w
+    a_w, a_h = max(2, int(w1 * scale) // 2 * 2), max(2, int(h1 * scale) // 2 * 2)
+    b_w, b_h = max(2, int(w2 * scale) // 2 * 2), max(2, int(h2 * scale) // 2 * 2)
+    g = int(gap * scale)
+    if layout == "side":
+        return [(a_w, a_h, cx, cy + (ch - a_h) // 2),
+                (b_w, b_h, cx + a_w + g, cy + (ch - b_h) // 2)]
+    return [(a_w, a_h, cx + (cw - a_w) // 2, cy),
+            (b_w, b_h, cx + (cw - b_w) // 2, cy + a_h + g)]
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data):
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    except OSError:
+        pass
+
+
+def make_dpi_aware():
+    """Windows display scaling (125 %, 150 %...): without this, Windows
+    enlarges the window and blurs it, and it can be bigger than the screen."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def initial_window_size(saved, content_ratio):
+    """A window that fits the PC's screen: the saved size if it still fits,
+    else about 80 % of the screen with the shape of the picture."""
+    try:
+        desk_w, desk_h = pygame.display.get_desktop_sizes()[0]
+    except Exception:
+        info = pygame.display.Info()
+        desk_w, desk_h = info.current_w, info.current_h
+    max_w, max_h = int(desk_w * 0.9), int(desk_h * 0.85)
+    if saved and len(saved) == 2:
+        w, h = int(saved[0]), int(saved[1])
+        if 320 <= w <= max_w and 240 <= h <= max_h:
+            return w, h
+    w, h, _, _ = fit(content_ratio, 1.0, int(desk_w * 0.8), int(desk_h * 0.8))
+    return max(480, w), max(300, h)
+
+
+# ---------------------------------------------------- device companion ---
+#
+# Sound and control need a small program on the device
+# (thor-mirror-server.jar, built from the "server" folder). The PC sends it
+# with adb, starts it with app_process, and talks to it through
+# "adb forward" sockets.
+
+SERVER_JAR = "thor-mirror-server.jar"
+SERVER_REMOTE = "/data/local/tmp/thor-mirror-server.jar"
+SERVER_CLASS = "com.thormirror.Server"
+SOCKET_NAME = "thormirror"
+
+# pygame key -> Android keycode
+ANDROID_KEYS = {}
+
+
+def build_key_map():
+    keys = ANDROID_KEYS
+    for index, letter in enumerate("abcdefghijklmnopqrstuvwxyz"):
+        keys[getattr(pygame, f"K_{letter}")] = 29 + index          # KEYCODE_A..Z
+    for digit in range(10):
+        keys[getattr(pygame, f"K_{digit}")] = 7 + digit            # KEYCODE_0..9
+        keys[getattr(pygame, f"K_KP{digit}")] = 144 + digit        # KEYCODE_NUMPAD_0..9
+    keys.update({
+        pygame.K_SPACE: 62, pygame.K_RETURN: 66, pygame.K_KP_ENTER: 66,
+        pygame.K_BACKSPACE: 67, pygame.K_TAB: 61, pygame.K_DELETE: 112,
+        pygame.K_UP: 19, pygame.K_DOWN: 20, pygame.K_LEFT: 21, pygame.K_RIGHT: 22,
+        pygame.K_HOME: 122, pygame.K_END: 123,
+        pygame.K_PAGEUP: 24, pygame.K_PAGEDOWN: 25,          # volume up / down
+        pygame.K_COMMA: 55, pygame.K_PERIOD: 56, pygame.K_MINUS: 69,
+        pygame.K_EQUALS: 70, pygame.K_SLASH: 76, pygame.K_SEMICOLON: 74,
+        pygame.K_QUOTE: 75, pygame.K_LEFTBRACKET: 71, pygame.K_RIGHTBRACKET: 72,
+        pygame.K_BACKSLASH: 73, pygame.K_BACKQUOTE: 68,
+        pygame.K_LSHIFT: 59, pygame.K_RSHIFT: 60, pygame.K_LCTRL: 113,
+        pygame.K_RCTRL: 114, pygame.K_LALT: 57, pygame.K_RALT: 58,
+    })
+
+
+def android_meta(mods):
+    meta = 0
+    if mods & pygame.KMOD_SHIFT:
+        meta |= 0x1        # META_SHIFT_ON
+    if mods & pygame.KMOD_ALT:
+        meta |= 0x2        # META_ALT_ON
+    if mods & pygame.KMOD_CTRL:
+        meta |= 0x1000     # META_CTRL_ON
+    return meta
+
+
+class AudioPlayer:
+    """Plays raw PCM (48 kHz, stereo, 16-bit) with a small buffer, so the
+    sound stays close to the picture."""
+
+    START = 0.05        # seconds buffered before playing
+    MAX = 0.20          # above this, old sound is dropped to catch up
+
+    def __init__(self, rate, channels):
+        import sounddevice
+        self.bytes_per_second = rate * channels * 2
+        self.buffer = bytearray()
+        self.lock = threading.Lock()
+        self.playing = False
+        self.stream = sounddevice.RawOutputStream(
+            samplerate=rate, channels=channels, dtype="int16",
+            latency="low", callback=self._callback)
+        self.stream.start()
+
+    def feed(self, data):
+        with self.lock:
+            self.buffer += data
+            limit = int(self.MAX * self.bytes_per_second)
+            if len(self.buffer) > limit:
+                keep = int(self.START * self.bytes_per_second) // 4 * 4
+                del self.buffer[:len(self.buffer) - keep]
+            if not self.playing and len(self.buffer) >= self.START * self.bytes_per_second:
+                self.playing = True
+
+    def _callback(self, outdata, frames, _time, _status):
+        wanted = len(outdata)
+        with self.lock:
+            if not self.playing:
+                outdata[:] = b"\x00" * wanted
+                return
+            chunk = bytes(self.buffer[:wanted])
+            del self.buffer[:wanted]
+            if len(chunk) < wanted:          # ran dry: wait to buffer again
+                self.playing = False
+        outdata[:len(chunk)] = chunk
+        if len(chunk) < wanted:
+            outdata[len(chunk):] = b"\x00" * (wanted - len(chunk))
+
+    def close(self):
+        try:
+            self.stream.stop()
+            self.stream.close()
+        except Exception:
+            pass
+
+
+class Companion:
+    """The program on the device, for sound and control."""
+
+    def __init__(self, serial, sound, control):
+        self.serial = serial
+        self.sound = sound              # "console", "pc" or "both"
+        self.want_control = control
+        self.proc = None
+        self.port = None
+        self.sockets = []
+        self.control_socket = None
+        self.player = None
+        self.screens = 1
+        self.alive = True
+        self.notes = []                 # messages for the user
+        self.lock = threading.Lock()
+
+    def start(self):
+        """Blocking (run it in a background thread). Returns self."""
+        if self.sound == "console" and not self.want_control:
+            return self
+        jar = os.path.join(HERE, SERVER_JAR)
+        if not os.path.isfile(jar):
+            self.notes.append("Sound and control need thor-mirror-server.jar next to "
+                              "the program.")
+            log(f"Missing {jar}")
+            return self
+        try:
+            self._launch(jar)
+        except Exception as exc:
+            self.notes.append(f"Sound and control are not available: {exc}")
+            log(f"Companion: {exc}")
+            self.stop()
+            return self
+        if self.sound in ("pc", "both"):
+            self._open_audio()
+        if self.want_control:
+            self._open_control()
+        return self
+
+    def _launch(self, jar):
+        adb("-s", self.serial, "shell", f"pkill -f {SERVER_CLASS}")
+        out = adb("-s", self.serial, "push", jar, SERVER_REMOTE, timeout=30)
+        if "error" in out.lower() and "pushed" not in out.lower():
+            raise RuntimeError(f"cannot send the program to the device ({out.strip()})")
+        cmd = [ADB, "-s", self.serial, "shell",
+               f"CLASSPATH={SERVER_REMOTE} app_process / {SERVER_CLASS}"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     creationflags=NO_WINDOW)
+        ready = threading.Event()
+
+        def read_output():
+            for raw in self.proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                log(f"  device: {line}")
+                if line.startswith("READY"):
+                    ready.set()
+            self.alive = False
+            ready.set()
+
+        threading.Thread(target=read_output, daemon=True).start()
+        if not ready.wait(8) or not self.alive:
+            raise RuntimeError("the program did not start on the device")
+        out = adb("-s", self.serial, "forward", "tcp:0", f"localabstract:{SOCKET_NAME}")
+        match = re.search(r"(\d+)", out)
+        if not match:
+            raise RuntimeError(f"adb forward failed ({out.strip()})")
+        self.port = int(match.group(1))
+
+    def _connect(self, request):
+        import socket
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.sendall(request.encode("ascii") + b"\n")
+        header = b""
+        while not header.endswith(b"\n") and len(header) < 300:
+            byte = sock.recv(1)
+            if not byte:
+                break
+            header += byte
+        header = header.decode("ascii", "replace").strip()
+        sock.settimeout(None)
+        with self.lock:
+            self.sockets.append(sock)
+        return sock, header
+
+    def _open_audio(self):
+        try:
+            sock, header = self._connect(f"AUDIO {self.sound}")
+        except OSError as exc:
+            self.notes.append(f"Sound: no connection ({exc})")
+            return
+        if not header.startswith("OK"):
+            log(f"Sound: {header}")
+            reason = header.replace("ERR ", "", 1).split(":")[0]
+            self.notes.append(f"Sound: {reason}. Details in thor_mirror.log")
+            return
+        parts = header.split()
+        rate, channels = int(parts[1]), int(parts[2])
+        try:
+            self.player = AudioPlayer(rate, channels)
+        except Exception as exc:
+            self.notes.append(f"Sound: the PC cannot play it ({exc})")
+            log(f"Sound player: {exc}")
+            return
+        log(f"Sound on the {'PC and the device' if self.sound == 'both' else 'PC'} "
+            f"({parts[3] if len(parts) > 3 else ''})")
+
+        def receive():
+            try:
+                while self.alive:
+                    data = sock.recv(16384)
+                    if not data:
+                        break
+                    self.player.feed(data)
+            except OSError:
+                pass
+        threading.Thread(target=receive, daemon=True).start()
+
+    def _open_control(self):
+        try:
+            sock, header = self._connect("CONTROL")
+        except OSError as exc:
+            self.notes.append(f"Control: no connection ({exc})")
+            return
+        if not header.startswith("OK"):
+            self.notes.append("Control: " + header.replace("ERR ", "", 1))
+            return
+        parts = header.split()
+        self.screens = int(parts[1]) if len(parts) > 1 else 1
+        self.control_socket = sock
+        log("Control from the PC is on.")
+
+    # -- events (main thread) ------------------------------------------------
+
+    def _send(self, data):
+        sock = self.control_socket
+        if sock is None:
+            return
+        try:
+            sock.sendall(data)
+        except OSError:
+            self.control_socket = None
+
+    def touch(self, action, screen, fx, fy):
+        """action 0 down, 1 up, 2 move; fx, fy from 0 to 1 across the screen."""
+        x = max(0, min(65535, int(fx * 65535)))
+        y = max(0, min(65535, int(fy * 65535)))
+        self._send(bytes([1, action, screen]) + x.to_bytes(2, "big") + y.to_bytes(2, "big"))
+
+    def key(self, action, screen, keycode, meta=0):
+        self._send(bytes([2, action, screen]) + keycode.to_bytes(4, "big", signed=True)
+                   + meta.to_bytes(4, "big", signed=True))
+
+    def has_control(self):
+        return self.control_socket is not None
+
+    def stop(self):
+        self.alive = False
+        with self.lock:
+            sockets, self.sockets = self.sockets, []
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self.control_socket = None
+        if self.player:
+            self.player.close()
+            self.player = None
+        if self.port:
+            adb("-s", self.serial, "forward", "--remove", f"tcp:{self.port}", timeout=5)
+            self.port = None
+        if self.proc:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            self.proc = None
+
+
+# ------------------------------------------------------------------ ui ---
+
+BG = (16, 16, 20)
+PANEL = (30, 30, 38)
+BUTTON = (50, 50, 62)
+HOVER = (70, 70, 88)
+ACCENT = (236, 176, 52)          # peanut gold
+ACCENT_TEXT = (30, 22, 8)
+GO = (52, 150, 86)
+GO_HOVER = (64, 176, 102)
+TEXT = (235, 235, 240)
+MUTED = (150, 150, 165)
+WARN = (240, 120, 90)
+
+QUALITY_HINTS = {
+    "smooth": "Most fluid, lighter picture. Good for weak Wi-Fi.",
+    "balanced": "A good mix of fluidity and sharpness.",
+    "quality": "Sharp picture at full size.",
+    "max": "Sharpest. Best over USB, with a fast PC.",
+}
+
+
+class Button:
+    def __init__(self, rect, text, action, selected=False, kind="normal", enabled=True):
+        self.rect = pygame.Rect(rect)
+        self.text = text
+        self.action = action
+        self.selected = selected
+        self.kind = kind            # "normal", "go" or "small"
+        self.enabled = enabled
+
+    def draw(self, surface, font, mouse):
+        hover = self.enabled and self.rect.collidepoint(mouse)
+        if self.selected:
+            color, text_color = ACCENT, ACCENT_TEXT
+        elif self.kind == "go":
+            color, text_color = (GO_HOVER if hover else GO), (255, 255, 255)
+        else:
+            color, text_color = (HOVER if hover else BUTTON), TEXT
+        if not self.enabled:
+            color, text_color = (40, 40, 48), (95, 95, 105)
+        pygame.draw.rect(surface, color, self.rect, border_radius=10)
+        label = font.render(self.text, True, text_color)
+        surface.blit(label, label.get_rect(center=self.rect.center))
+
+
+def row_of_buttons(x, y, width, height, items, gap=10):
+    """[(text, action, selected)] -> Buttons sharing a row evenly."""
+    count = len(items)
+    each = (width - gap * (count - 1)) // count
+    buttons = []
+    for index, (text, action, selected) in enumerate(items):
+        rect = (x + index * (each + gap), y, each, height)
+        buttons.append(Button(rect, text, action, selected))
+    return buttons
+
+
+# ----------------------------------------------------------------- app ---
+
+class Mirror:
+    def __init__(self, args):
+        self.args = args
+        self.settings = load_settings()
+        self.screen_choice = args.screen or self.settings.get("screen", "main")
+        self.layout = args.layout or self.settings.get("layout", "stacked")
+        self.quality = args.quality or self.settings.get("quality", "balanced")
+        if self.quality not in QUALITIES:
+            self.quality = "balanced"
+        self.show_fps = bool(self.settings.get("show_fps", False))
+        self.sound = args.sound or self.settings.get("sound", "console")
+        if self.sound not in SOUND_MODES:
+            self.sound = "console"
+        self.control = bool(self.settings.get("control", False)) if args.control is None \
+            else args.control == "on"
+        self.companion = None
+        self.pressed = None             # (screen index, box) while the mouse is held
+        # Start on the home screen, unless the screen was given on the
+        # command line (shortcuts such as "ThorMirror - bottom screen.bat").
+        self.state = "mirror" if (args.screen or args.start) else "home"
+        self.mode = None                # "usb" or "wifi"
+        self.serial = None
+        self.views = []
+        self.status = "Looking for the device..."
+        self.quick_fails = 0
+        self.next_try = 0.0
+        self.fullscreen = False
+        self.usb = None                 # serial seen over USB by the watcher
+        self.usb_checked = False
+        self.connecting = False
+        self.pending = None
+        self.started_at = 0.0
+        self.toast_text = ""
+        self.toast_until = 0.0
+        self.show_help = False
+        self.dirty = True
+        self.fps_count = 0
+        self.fps_value = 0.0
+        self.fps_since = time.monotonic()
+        self.last_click = 0.0
+        self.last_motion = 0.0
+        self.toolbar_shown = False
+        self.buttons = []
+        self.info_lines = []            # results shown on the home screen
+        self.busy = ""                  # long task running (build, list)
+
+        make_dpi_aware()
+        os.environ.setdefault("SDL_VIDEO_CENTERED", "1")
+        pygame.init()
+        pygame.display.set_caption(APP)
+        icon = os.path.join(BUNDLE, "docs", "icon-64.png")
+        if os.path.isfile(icon):
+            try:
+                pygame.display.set_icon(pygame.image.load(icon))
+            except Exception:
+                pass
+        ratio = 16 / 9
+        if self.state == "mirror" and self.screen_choice == "both":
+            ratio = 1920 / 2075 if self.layout == "stacked" else 3118 / 1080
+        self.window_size = initial_window_size(self.settings.get("window"), ratio)
+        self.window = pygame.display.set_mode(self.window_size, pygame.RESIZABLE)
+        self.title_font = pygame.font.SysFont("segoeui,arial", 34, bold=True)
+        self.font = pygame.font.SysFont("segoeui,arial", 22)
+        self.small = pygame.font.SysFont("segoeui,arial", 17)
+        threading.Thread(target=self._watch_usb, daemon=True).start()
+        if self.state == "mirror":
+            self.toast(f"Quality: {self.quality_text()}   (move the mouse for the buttons)")
+
+    # -- settings ---------------------------------------------------------
+
+    def quality_text(self):
+        label, scale, usb, wifi = QUALITIES[self.quality]
+        rate = usb if self.mode != "wifi" else wifi
+        return f"{label} - {rate} Mbit/s"
+
+    def rates(self):
+        """Bitrates (USB, Wi-Fi) in bit/s: the preset, or the command line."""
+        _, _, usb, wifi = QUALITIES[self.quality]
+        usb = parse_rate(self.args.usb_bitrate) if self.args.usb_bitrate else usb * 1_000_000
+        wifi = parse_rate(self.args.wifi_bitrate) if self.args.wifi_bitrate else wifi * 1_000_000
+        return usb, wifi
+
+    def save(self):
+        data = dict(self.settings)
+        data.update(screen=self.screen_choice, layout=self.layout,
+                    quality=self.quality, show_fps=self.show_fps,
+                    sound=self.sound, control=self.control)
+        if not self.fullscreen:
+            data["window"] = list(self.window.get_size())
+        self.settings = data
+        save_settings(data)
+
+    def toast(self, text, seconds=2.5):
+        self.toast_text = text
+        self.toast_until = time.monotonic() + seconds
+        self.dirty = True
+
+    # -- connection ------------------------------------------------------
+
+    def _watch_usb(self):
+        """Background thread: checks every 2 s whether the device is on USB."""
+        while True:
+            usb = find_usb(self.args.serial)
+            if usb != self.usb or not self.usb_checked:
+                self.usb = usb
+                self.usb_checked = True
+                if self.state == "home":
+                    self.dirty = True
+            time.sleep(2)
+
+    def _companion_for(self, serial):
+        """The device program for sound and control: the running one if it
+        still fits, else a new one (started here, in the background)."""
+        current = self.companion
+        if current and current.serial == serial and current.alive \
+                and current.sound == self.sound and current.want_control == self.control:
+            return current
+        if self.sound == "console" and not self.control:
+            return None
+        return Companion(serial, self.sound, self.control).start()
+
+    def _connect(self, choice):
+        """Background thread: USB first, else Wi-Fi. Sets self.pending."""
+        args = self.args
+        try:
+            usb = find_usb(args.serial)
+            if usb:
+                prepare_usb(usb, args.ip)
+                usb = find_usb(args.serial) or usb
+                plan = screen_plan(usb, choice)
+                self.pending = (usb, "usb", plan, choice, self._companion_for(usb))
+                return
+            target = connect_wifi(args.ip)
+            if target:
+                plan = screen_plan(target, choice)
+                self.pending = (target, "wifi", plan, choice, self._companion_for(target))
+                return
+            self.status = ("Device not found. Plug it in by USB "
+                           "(once after each restart of the device, for Wi-Fi).")
+            self.dirty = True
+            self.next_try = time.monotonic() + 3
+        finally:
+            self.connecting = False
+
+    def open_pending(self):
+        """Main thread: starts the streams the connecting thread prepared."""
+        if self.pending is None:
+            return
+        serial, mode, plan, choice, companion = self.pending
+        self.pending = None
+        if self.state != "mirror" or choice != self.screen_choice:
+            self.next_try = 0           # went home or switched screens meanwhile
+            if companion and companion is not self.companion:
+                companion.stop()
+            return
+        if companion is not self.companion:
+            self.stop_companion()
+            self.companion = companion
+            if companion and companion.notes:
+                self.toast(companion.notes[0], 7)
+        if self.mode != mode or self.serial != serial:
+            log(f"Mirroring over {'USB' if mode == 'usb' else 'Wi-Fi'}: {serial}")
+        self.serial, self.mode = serial, mode
+        usb_rate, wifi_rate = self.rates()
+        rate = usb_rate if mode == "usb" else wifi_rate
+        _, scale, _, _ = QUALITIES[self.quality]
+        # Two screens share the bitrate: 60 % main, 40 % bottom.
+        shares = [1.0] if len(plan) == 1 else [0.6, 0.4]
+        old = {view.name: view for view in self.views}
+        self.views = []
+        for (name, record_id, native), share in zip(plan, shares):
+            size = self.args.size if (self.args.size and name == "main") \
+                else encode_size(native, scale)
+            view = old.get(name) or View(name)   # keep the last picture meanwhile
+            view.stream = Stream(serial, int(rate * share), size, record_id, name)
+            self.views.append(view)
+            log(f"  {name}: {size or 'full size'}, {rate * share / 1e6:.1f} Mbit/s")
+        self.started_at = time.monotonic()
+        self.status = "Waiting for the picture..."
+        self.dirty = True
+        self.update_caption()
+
+    def update_caption(self):
+        if self.state == "home":
+            pygame.display.set_caption(APP)
+            return
+        label = {"usb": "USB", "wifi": "Wi-Fi"}.get(self.mode, "connecting")
+        which = SCREEN_NAMES.get(self.screen_choice, f"screen {self.screen_choice}")
+        pygame.display.set_caption(f"{APP} - {label} - {which} - "
+                                   f"{QUALITIES[self.quality][0]}")
+
+    def close_streams(self):
+        for view in self.views:
+            view.close()
+
+    def stop_companion(self):
+        if self.companion:
+            self.companion.stop()
+            self.companion = None
+        self.pressed = None
+
+    def streaming(self):
+        return any(view.stream for view in self.views)
+
+    def restart(self):
+        self.close_streams()
+        self.next_try = 0
+
+    def watch_connection(self):
+        """Switches to USB as soon as it is plugged in, to Wi-Fi when unplugged."""
+        if not self.streaming():
+            return
+        if self.mode == "wifi" and self.usb:
+            log("USB plugged in: switching to USB.")
+            self.toast("USB: switching for the best picture")
+            self.restart()
+        elif self.mode == "usb" and not self.usb:
+            log("USB unplugged: switching to Wi-Fi.")
+            self.toast("USB unplugged: switching to Wi-Fi")
+            self.restart()
+
+    def keep_streaming(self):
+        """Restarts the streams when one ends; waits a bit after quick failures."""
+        if self.streaming():
+            ended = [v for v in self.views if v.stream and not v.stream.alive]
+            if not ended:
+                return
+            lived = time.monotonic() - self.started_at
+            errors = [e for v in ended for e in v.stream.errors]
+            self.close_streams()
+            if lived < 3:
+                self.quick_fails += 1
+                if errors:
+                    self.status = f"The device said: {errors[-1]}"
+                    log(self.status)
+                self.next_try = time.monotonic() + min(2 * self.quick_fails, 10)
+            else:
+                self.quick_fails = 0   # normal end (time limit): restart now
+                self.next_try = 0
+        if not self.connecting and self.pending is None \
+                and time.monotonic() >= self.next_try:
+            self.connecting = True
+            threading.Thread(target=self._connect, args=(self.screen_choice,),
+                             daemon=True).start()
+
+    # -- home screen -------------------------------------------------------
+
+    def start_mirror(self):
+        self.state = "mirror"
+        self.views = []
+        self.quick_fails = 0
+        self.next_try = 0
+        self.status = "Connecting..."
+        self.last_motion = time.monotonic()
+        self.save()
+        self.update_caption()
+        self.toast("Move the mouse for the buttons. Esc: back to the menu.", 3.5)
+
+    def go_home(self):
+        self.close_streams()
+        self.stop_companion()
+        self.views = []
+        self.mode = None
+        self.state = "home"
+        if self.fullscreen:
+            self.toggle_fullscreen()
+        self.show_help = False
+        self.update_caption()
+        self.dirty = True
+
+    def set_screen(self, choice):
+        self.screen_choice = choice
+        self.dirty = True
+        self.save()
+
+    def set_layout(self, layout):
+        self.layout = layout
+        self.dirty = True
+        self.save()
+
+    def device_text(self):
+        if not self.usb_checked:
+            return ("Looking for the device...", MUTED)
+        if self.usb:
+            return (f"Plugged in by USB ({self.usb}): ready, best picture.", (120, 220, 140))
+        ip = self.args.ip or load_ip()
+        if ip:
+            return (f"Not on USB. Wi-Fi will be used ({ip}), if the device is "
+                    "on the same network.", ACCENT)
+        return ("No device on USB. Plug it in by USB the first time.", WARN)
+
+    def list_screens_task(self):
+        def work():
+            self.busy = "Reading the device's screens..."
+            self.dirty = True
+            try:
+                serial = find_usb(self.args.serial) or connect_wifi(self.args.ip)
+                if not serial:
+                    self.info_lines = ["Device not found. Plug it in by USB."]
+                    return
+                sizes = screen_sizes(serial)
+                lines = []
+                for index, (screen_id, _desc) in enumerate(list_screens(serial)):
+                    name = "Main screen" if index == 0 else (
+                        "Bottom screen" if index == 1 else f"Screen {index + 1}")
+                    size = " x ".join(map(str, sizes[screen_id])) if screen_id in sizes else "?"
+                    lines.append(f"{name}: {size}   (id {screen_id})")
+                self.info_lines = lines or ["No screen found."]
+            finally:
+                self.busy = ""
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_folder(self):
+        try:
+            if os.name == "nt":
+                os.startfile(HERE)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", HERE])
+            else:
+                subprocess.Popen(["xdg-open", HERE])
+        except OSError:
+            pass
+
+    def build_exe_task(self):
+        """From the source code only: makes ThorMirror.exe with PyInstaller."""
+        def work():
+            self.busy = "Building ThorMirror.exe... (a few minutes)"
+            self.info_lines = []
+            self.dirty = True
+            log_path = os.path.join(HERE, "build.log")
+            try:
+                with open(log_path, "w", encoding="utf-8") as out:
+                    cmd = [sys.executable.replace("pythonw.exe", "python.exe"),
+                           "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
+                           "--name", "ThorMirror", "--collect-binaries", "av",
+                           "--collect-submodules", "av",
+                           "--collect-data", "_sounddevice_data",
+                           "--icon", os.path.join("docs", "icon.ico"),
+                           "--add-data", os.path.join("docs", "icon-64.png") + os.pathsep + "docs",
+                           "thor_mirror.py"]
+                    res = subprocess.run(cmd, cwd=HERE, stdout=out, stderr=subprocess.STDOUT,
+                                         creationflags=NO_WINDOW)
+                if res.returncode != 0:
+                    self.info_lines = ["The build failed. Details: build.log"]
+                    return
+                package = os.path.join(HERE, "package", "ThorMirror")
+                shutil.rmtree(os.path.join(HERE, "package"), ignore_errors=True)
+                shutil.copytree(os.path.join(HERE, "dist", "ThorMirror"), package)
+                os.makedirs(os.path.join(package, "licenses"), exist_ok=True)
+                if not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
+                    self.info_lines.append("Note: thor-mirror-server.jar is missing, so the "
+                                           "exe has no sound or control. Build the console "
+                                           "part first.")
+                for name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", SERVER_JAR):
+                    if os.path.isfile(os.path.join(HERE, name)):
+                        shutil.copy2(os.path.join(HERE, name), package)
+                release = os.path.join(HERE, "release")
+                if os.path.isdir(release):
+                    for name in os.listdir(release):
+                        shutil.copy2(os.path.join(release, name), package)
+                shutil.copy2(os.path.join(HERE, "LICENSE"),
+                             os.path.join(package, "licenses", "ThorMirror-LICENSE.txt"))
+                extra = os.path.join(HERE, "licenses")
+                if os.path.isdir(extra):
+                    for name in os.listdir(extra):
+                        shutil.copy2(os.path.join(extra, name),
+                                     os.path.join(package, "licenses", name))
+                notice = os.path.join(HERE, "tools", "pt", "platform-tools", "NOTICE.txt")
+                if os.path.isfile(notice):
+                    shutil.copy2(notice, os.path.join(package, "licenses",
+                                                      "platform-tools-NOTICE.txt"))
+                self.info_lines.insert(0, "Done: package\\ThorMirror\\ThorMirror.exe")
+                if os.name == "nt":
+                    os.startfile(package)
+            except Exception as exc:
+                self.info_lines = [f"The build failed: {exc}"]
+            finally:
+                self.busy = ""
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def build_server_task(self):
+        """From the source code only: builds thor-mirror-server.jar.
+        The first time it downloads Java and Android tools (about 500 MB)."""
+        def work():
+            jar = os.path.join(HERE, SERVER_JAR)
+            first = not os.path.isdir(os.path.join(HERE, "tools", "android-sdk"))
+            self.busy = ("Building the console part... The first time, about 500 MB of "
+                         "tools are downloaded: this can take 10 minutes or more."
+                         if first else "Building the console part...")
+            self.info_lines = []
+            self.dirty = True
+            log_path = os.path.join(HERE, "build-server.log")
+            try:
+                with open(log_path, "w", encoding="utf-8", errors="replace") as out:
+                    res = subprocess.run(["cmd", "/c", "build-server.bat", "nopause"],
+                                         cwd=HERE, stdout=out, stderr=subprocess.STDOUT,
+                                         creationflags=NO_WINDOW)
+                if res.returncode == 0 and os.path.isfile(jar):
+                    self.info_lines = ["Console part built: thor-mirror-server.jar. "
+                                       "Sound and control are ready."]
+                elif res.returncode == 2:
+                    self.info_lines = [
+                        "Google's Android SDK license must be accepted first, by you.",
+                        "Click 'Open the folder', double-click build-server.bat, read the",
+                        "license and type y. Then click 'Build console part' again."]
+                else:
+                    self.info_lines = ["The build of the console part failed. "
+                                       "Details: build-server.log"]
+            except Exception as exc:
+                self.info_lines = [f"The build of the console part failed: {exc}"]
+            finally:
+                self.busy = ""
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def draw_home(self, mouse):
+        win_w, win_h = self.window.get_size()
+        self.window.fill(BG)
+        width = min(760, win_w - 40)
+        x = (win_w - width) // 2
+        buttons = []
+
+        # Content height, to center it vertically
+        both = self.screen_choice == "both"
+        content_h = 700 + (60 if both else 0) + 26 * len(self.info_lines) + (30 if self.busy else 0)
+        y = max(16, (win_h - content_h) // 2)
+
+        title = self.title_font.render(APP, True, TEXT)
+        self.window.blit(title, (x, y))
+        version = self.small.render(f"v{VERSION}  -  made for the AYN Thor", True, MUTED)
+        self.window.blit(version, (x + title.get_width() + 14, y + 16))
+        y += 54
+
+        text, color = self.device_text()
+        pygame.draw.rect(self.window, PANEL, (x, y, width, 44), border_radius=10)
+        pygame.draw.circle(self.window, color, (x + 22, y + 22), 7)
+        self.window.blit(self.small.render(text, True, TEXT), (x + 40, y + 12))
+        y += 62
+
+        self.window.blit(self.font.render("Screen", True, MUTED), (x, y))
+        y += 32
+        buttons += row_of_buttons(x, y, width, 46, [
+            ("Main screen", lambda: self.set_screen("main"), self.screen_choice == "main"),
+            ("Bottom screen", lambda: self.set_screen("bottom"), self.screen_choice == "bottom"),
+            ("Both screens", lambda: self.set_screen("both"), both),
+        ])
+        y += 58
+        if both:
+            buttons += row_of_buttons(x, y, width, 40, [
+                ("Stacked, like on the device", lambda: self.set_layout("stacked"),
+                 self.layout == "stacked"),
+                ("Side by side", lambda: self.set_layout("side"), self.layout == "side"),
+            ])
+            y += 60
+
+        self.window.blit(self.font.render("Quality", True, MUTED), (x, y))
+        y += 32
+        buttons += row_of_buttons(x, y, width, 46, [
+            (QUALITIES[q][0], (lambda q=q: self.choose_quality(q)), self.quality == q)
+            for q in QUALITY_ORDER
+        ])
+        y += 54
+        label, scale, usb, wifi = QUALITIES[self.quality]
+        hint = (f"{QUALITY_HINTS[self.quality]}  "
+                f"USB {usb} Mbit/s, Wi-Fi {wifi} Mbit/s")
+        self.window.blit(self.small.render(hint, True, MUTED), (x, y))
+        y += 40
+
+        self.window.blit(self.font.render("Sound", True, MUTED), (x, y))
+        half = (width - 20) // 2
+        self.window.blit(self.font.render("Control from the PC", True, MUTED),
+                         (x + half + 20, y))
+        y += 32
+        buttons += row_of_buttons(x, y, half, 44, [
+            ("Console", lambda: self.set_sound("console"), self.sound == "console"),
+            ("PC", lambda: self.set_sound("pc"), self.sound == "pc"),
+            ("Both", lambda: self.set_sound("both"), self.sound == "both"),
+        ], gap=8)
+        buttons += row_of_buttons(x + half + 20, y, half, 44, [
+            ("Off", lambda: self.set_control(False), not self.control),
+            ("On", lambda: self.set_control(True), self.control),
+        ], gap=8)
+        y += 52
+        if (self.sound != "console" or self.control) \
+                and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
+            missing = self.small.render(
+                "thor-mirror-server.jar is missing: sound on the PC and control "
+                "will not work." + ("" if FROZEN else " Click 'Build console part'."),
+                True, WARN)
+            self.window.blit(missing, (x, y + 22))
+        sound_hint = {"console": "Sound stays on the console.",
+                      "pc": "Sound on the PC, the console is silent.",
+                      "both": "Sound on the PC and on the console."}[self.sound]
+        control_hint = ("Mouse = touch, right click = Back, keyboard = keys."
+                        if self.control else "The PC only shows the picture.")
+        self.window.blit(self.small.render(sound_hint, True, MUTED), (x, y))
+        self.window.blit(self.small.render(control_hint, True, MUTED), (x + half + 20, y))
+        y += 50
+
+        start = Button((x, y, width, 64), "Start", self.start_mirror, kind="go",
+                       enabled=not self.busy)
+        buttons.append(start)
+        y += 80
+
+        small_items = [("Show the screens", self.list_screens_task, False),
+                       ("Open the folder", self.open_folder, False),
+                       ("Help", self.toggle_help, self.show_help)]
+        if not FROZEN and os.name == "nt":
+            small_items.append(("Build console part", self.build_server_task, False))
+            small_items.append(("Build the .exe", self.build_exe_task, False))
+        row = row_of_buttons(x, y, width, 38, small_items)
+        for button in row:
+            button.enabled = not self.busy
+        buttons += row
+        y += 52
+
+        if self.busy:
+            self.window.blit(self.small.render(self.busy, True, ACCENT), (x, y))
+            y += 30
+        for line in self.info_lines:
+            self.window.blit(self.small.render(line, True, TEXT), (x, y))
+            y += 26
+
+        for button in buttons:
+            button.draw(self.window, self.small if button.rect.height < 44 else self.font, mouse)
+        self.buttons = buttons
+
+    def set_sound(self, sound):
+        """Sound: on the console, on the PC, or both."""
+        if sound == self.sound:
+            return
+        self.sound = sound
+        self.save()
+        self.dirty = True
+        if self.state == "mirror":
+            self.toast(f"Sound: {SOUND_NAMES[sound]}")
+            self.stop_companion()
+            self.restart()
+
+    def next_sound(self):
+        self.set_sound(SOUND_MODES[(SOUND_MODES.index(self.sound) + 1) % len(SOUND_MODES)])
+
+    def set_control(self, on):
+        if on == self.control:
+            return
+        self.control = on
+        self.save()
+        self.dirty = True
+        if self.state == "mirror":
+            self.toast("Control from the PC: on (F11 full screen, Esc menu)" if on
+                       else "Control from the PC: off")
+            self.stop_companion()
+            self.restart()
+
+    def choose_quality(self, quality):
+        self.quality = quality
+        self.dirty = True
+        self.save()
+
+    def toggle_help(self):
+        self.show_help = not self.show_help
+        self.dirty = True
+
+    # -- picture ---------------------------------------------------------
+
+    def boxes(self):
+        """Where each screen goes in the window (from the decoded sizes)."""
+        win_w, win_h = self.window.get_size()
+        sizes = []
+        for view in self.views:
+            src = view.stream.source_size if view.stream else None
+            if src is None and view.surface is not None:
+                src = view.surface.get_size()
+            if src is None:
+                return None
+            sizes.append(src)
+        if not sizes:
+            return None
+        return layout_boxes(sizes, win_w, win_h, self.layout)
+
+    def update_pictures(self):
+        boxes = self.boxes()
+        if boxes is None:
+            return
+        for view, (w, h, _, _) in zip(self.views, boxes):
+            if view.update((w, h)):
+                self.dirty = True
+                if view is self.views[0]:
+                    self.fps_count += 1
+
+    def toolbar_buttons(self):
+        """Buttons at the top of the picture while mirroring."""
+        win_w = self.window.get_width()
+        items = [("Menu", self.go_home, False),
+                 (f"Screen: {SCREEN_NAMES.get(self.screen_choice, self.screen_choice)}",
+                  self.next_screen, False),
+                 (f"Quality: {QUALITIES[self.quality][0]}", self.next_quality, False)]
+        if self.screen_choice == "both":
+            items.append(("Side by side" if self.layout == "stacked" else "Stacked",
+                          self.toggle_layout, False))
+        items += [(f"Sound: {SOUND_NAMES[self.sound]}", self.next_sound, False),
+                  ("Control: on" if self.control else "Control: off",
+                   lambda: self.set_control(not self.control), self.control),
+                  ("Exit full screen" if self.fullscreen else "Full screen",
+                   self.toggle_fullscreen, False),
+                  ("FPS", self.toggle_fps, self.show_fps)]
+        width = min(win_w - 20, 175 * len(items))
+        return row_of_buttons((win_w - width) // 2, 10, width, 38, items, gap=8)
+
+    def draw_mirror(self, mouse):
+        win_w, win_h = self.window.get_size()
+        self.window.fill((0, 0, 0))
+        boxes = self.boxes()
+        if boxes and all(v.has_picture() for v in self.views):
+            if len(boxes) == 2:
+                left = min(b[2] for b in boxes)
+                top = min(b[3] for b in boxes)
+                right = max(b[2] + b[0] for b in boxes)
+                bottom = max(b[3] + b[1] for b in boxes)
+                pad = max(4, (right - left) // 60)
+                body = pygame.Rect(left - pad, top - pad, right - left + 2 * pad,
+                                   bottom - top + 2 * pad)
+                pygame.draw.rect(self.window, (34, 34, 40), body, border_radius=pad * 2)
+            for view, (w, h, x, y) in zip(self.views, boxes):
+                surface = view.surface
+                if surface.get_size() != (w, h):
+                    surface = pygame.transform.scale(surface, (w, h))
+                self.window.blit(surface, (x, y))
+        else:
+            self.text_center(self.status, win_h // 2, self.font, (230, 230, 230))
+            self.text_center("Esc: back to the menu", win_h // 2 + 40, self.small, MUTED)
+
+        if self.show_fps:
+            link = {"usb": "USB", "wifi": "Wi-Fi"}.get(self.mode, "-")
+            self.label(f"{self.fps_value:4.0f} fps  |  {link}  |  "
+                       f"{QUALITIES[self.quality][0]}", 8, win_h - 34)
+        self.buttons = []
+        if self.toolbar_shown:
+            bar = pygame.Surface((win_w, 58), pygame.SRCALPHA)
+            bar.fill((0, 0, 0, 150))
+            self.window.blit(bar, (0, 0))
+            self.buttons = self.toolbar_buttons()
+            for button in self.buttons:
+                button.draw(self.window, self.small, mouse)
+
+    def draw(self):
+        now = time.monotonic()
+        if now - self.fps_since >= 1.0:
+            self.fps_value = self.fps_count / (now - self.fps_since)
+            self.fps_count = 0
+            self.fps_since = now
+            if self.show_fps and self.state == "mirror":
+                self.dirty = True
+        if self.toast_text and now > self.toast_until:
+            self.toast_text = ""
+            self.dirty = True
+        toolbar = self.state == "mirror" and (now - self.last_motion < 2.5)
+        if toolbar != self.toolbar_shown:
+            self.toolbar_shown = toolbar
+            pygame.mouse.set_visible(toolbar or self.state == "home" or not self.fullscreen)
+            self.dirty = True
+        if not self.dirty:
+            return
+        self.dirty = False
+
+        mouse = pygame.mouse.get_pos()
+        win_w, win_h = self.window.get_size()
+        if self.state == "home":
+            self.draw_home(mouse)
+        else:
+            self.draw_mirror(mouse)
+        if self.toast_text:
+            self.text_box(self.toast_text, win_w // 2, win_h - 60)
+        if self.show_help:
+            self.draw_help(win_w, win_h)
+        pygame.display.flip()
+
+    def text_center(self, text, y, font, color):
+        win_w = self.window.get_width()
+        surf = font.render(text, True, color)
+        self.window.blit(surf, surf.get_rect(center=(win_w // 2, y)))
+
+    def label(self, text, x, y):
+        surf = self.small.render(text, True, (255, 255, 255))
+        bg = pygame.Surface((surf.get_width() + 12, surf.get_height() + 6), pygame.SRCALPHA)
+        bg.fill((0, 0, 0, 170))
+        self.window.blit(bg, (x, y))
+        self.window.blit(surf, (x + 6, y + 3))
+
+    def text_box(self, text, cx, cy):
+        max_w = self.window.get_width() - 60
+        if self.small.size(text)[0] > max_w:
+            while text and self.small.size(text + "...")[0] > max_w:
+                text = text[:-1]
+            text += "..."
+        surf = self.small.render(text, True, (255, 255, 255))
+        bg = pygame.Surface((surf.get_width() + 28, surf.get_height() + 14), pygame.SRCALPHA)
+        bg.fill((20, 20, 20, 215))
+        rect = bg.get_rect(center=(cx, cy))
+        self.window.blit(bg, rect)
+        self.window.blit(surf, surf.get_rect(center=(cx, cy)))
+
+    def draw_help(self, win_w, win_h):
+        lines = [
+            f"{APP} {VERSION}",
+            "",
+            "While mirroring, move the mouse to show the buttons.",
+            "",
+            "With control on: mouse = touch, right click = Back,",
+            "middle click = Home, keyboard = keys of the console.",
+            "",
+            "Q  or  1 2 3 4     quality: Smooth / Balanced / Quality / Max  (control off)",
+            "B                  main screen / bottom screen / both",
+            "L                  both screens: stacked / side by side",
+            "F                  frame counter",
+            "F11 or double click     full screen",
+            "Esc                back to the menu",
+            "",
+            "USB is used when plugged in; Wi-Fi when unplugged.",
+            "After the device restarts, plug it in by USB once.",
+            "Choppy picture? Try Smooth or Balanced, or use USB.",
+            "",
+            "Click anywhere to close this help.",
+        ]
+        rendered = [self.small.render(line, True, TEXT) for line in lines]
+        width = max(s.get_width() for s in rendered) + 40
+        height = sum(s.get_height() + 4 for s in rendered) + 30
+        panel = pygame.Surface((width, height), pygame.SRCALPHA)
+        panel.fill((12, 12, 16, 235))
+        x, y = (win_w - width) // 2, (win_h - height) // 2
+        self.window.blit(panel, (x, y))
+        yy = y + 15
+        for surf in rendered:
+            self.window.blit(surf, (x + 20, yy))
+            yy += surf.get_height() + 4
+
+    # -- actions ---------------------------------------------------------
+
+    def toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        if self.fullscreen:
+            self.window_size = self.window.get_size()
+            self.window = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            self.window = pygame.display.set_mode(self.window_size, pygame.RESIZABLE)
+            pygame.mouse.set_visible(True)
+        self.dirty = True
+
+    def toggle_fps(self):
+        self.show_fps = not self.show_fps
+        self.dirty = True
+        self.save()
+
+    def set_quality(self, quality):
+        if quality == self.quality:
+            self.toast(f"Quality: {self.quality_text()}")
+            return
+        self.quality = quality
+        log(f"Quality: {self.quality_text()}")
+        self.toast(f"Quality: {self.quality_text()}")
+        self.save()
+        self.update_caption()
+        self.restart()
+
+    def next_quality(self):
+        index = QUALITY_ORDER.index(self.quality)
+        self.set_quality(QUALITY_ORDER[(index + 1) % len(QUALITY_ORDER)])
+
+    def next_screen(self):
+        """main -> bottom -> both -> main."""
+        current = self.screen_choice if self.screen_choice in SCREEN_MODES else "main"
+        self.screen_choice = SCREEN_MODES[(SCREEN_MODES.index(current) + 1) % len(SCREEN_MODES)]
+        log(f"Showing the {SCREEN_NAMES[self.screen_choice]}.")
+        self.toast(f"Showing the {SCREEN_NAMES[self.screen_choice]}")
+        self.close_streams()
+        self.views = []
+        self.next_try = 0
+        self.save()
+        self.update_caption()
+
+    def toggle_layout(self):
+        """Both screens: stacked <-> side by side."""
+        self.layout = "side" if self.layout == "stacked" else "stacked"
+        self.toast("Side by side" if self.layout == "side" else "Stacked, like on the device")
+        self.save()
+
+    def controlling(self):
+        return (self.state == "mirror" and self.control and self.companion is not None
+                and self.companion.has_control())
+
+    def screen_at(self, pos):
+        """(screen index, fx, fy) of the point under the mouse, or None."""
+        boxes = self.boxes()
+        if not boxes:
+            return None
+        for view, (w, h, x, y) in zip(self.views, boxes):
+            if x <= pos[0] < x + w and y <= pos[1] < y + h:
+                index = 1 if view.name == "bottom" else 0
+                return index, (pos[0] - x) / w, (pos[1] - y) / h, (w, h, x, y)
+        return None
+
+    def key_screen(self):
+        """The screen that gets the keyboard: the main one, or the bottom one
+        when it is the only one shown."""
+        names = [view.name for view in self.views]
+        return 1 if names == ["bottom"] else 0
+
+    def mouse_down(self, event):
+        if self.controlling() and not self.show_help \
+                and not any(b.rect.collidepoint(event.pos) for b in self.buttons):
+            if event.button == 1:
+                hit = self.screen_at(event.pos)
+                if hit:
+                    index, fx, fy, box = hit
+                    self.pressed = (index, box)
+                    self.companion.touch(0, index, fx, fy)
+                return
+            if event.button in (2, 3):          # middle: Home, right: Back
+                code = 3 if event.button == 2 else 4
+                self.companion.key(0, self.key_screen(), code)
+                self.companion.key(1, self.key_screen(), code)
+                return
+        if event.button == 1:
+            self.click(event.pos)
+
+    def mouse_move(self, event):
+        if self.pressed and self.controlling():
+            index, (w, h, x, y) = self.pressed
+            fx = min(1.0, max(0.0, (event.pos[0] - x) / w))
+            fy = min(1.0, max(0.0, (event.pos[1] - y) / h))
+            self.companion.touch(2, index, fx, fy)
+
+    def mouse_up(self, event):
+        if event.button == 1 and self.pressed:
+            index, (w, h, x, y) = self.pressed
+            self.pressed = None
+            if self.controlling():
+                fx = min(1.0, max(0.0, (event.pos[0] - x) / w))
+                fy = min(1.0, max(0.0, (event.pos[1] - y) / h))
+                self.companion.touch(1, index, fx, fy)
+
+    def click(self, pos):
+        """Mouse click: help panel, buttons, or double click for full screen."""
+        if self.show_help:
+            self.show_help = False
+            self.dirty = True
+            return
+        for button in self.buttons:
+            if button.enabled and button.rect.collidepoint(pos):
+                button.action()
+                self.dirty = True
+                return
+        if self.state == "mirror" and not self.controlling():
+            now = time.monotonic()
+            if now - self.last_click < 0.35:
+                self.toggle_fullscreen()
+            self.last_click = now
+
+    def handle_events(self):
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return False
+            if event.type in (pygame.VIDEORESIZE, pygame.WINDOWRESIZED,
+                              pygame.WINDOWSIZECHANGED, pygame.WINDOWEXPOSED,
+                              pygame.WINDOWRESTORED, pygame.WINDOWMAXIMIZED):
+                self.dirty = True
+            elif event.type == pygame.MOUSEMOTION:
+                if self.state == "mirror":
+                    self.last_motion = time.monotonic()
+                    self.mouse_move(event)
+                    if self.toolbar_shown:
+                        self.dirty = True   # button hover
+                else:
+                    self.dirty = True
+            elif event.type == pygame.MOUSEBUTTONDOWN:
+                self.mouse_down(event)
+            elif event.type == pygame.MOUSEBUTTONUP:
+                self.mouse_up(event)
+            elif event.type == pygame.KEYDOWN:
+                if self.forward_key(event, 0):
+                    continue
+                if not self.handle_key(event.key):
+                    return False
+            elif event.type == pygame.KEYUP:
+                self.forward_key(event, 1)
+        return True
+
+    def forward_key(self, event, action):
+        """With control on, keys go to the console (except F11 and Esc).
+        Returns True when the key was sent."""
+        if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE):
+            return False
+        code = ANDROID_KEYS.get(event.key)
+        if code is None:
+            return action == 0 and event.key not in (pygame.K_h, pygame.K_F1)
+        self.companion.key(action, self.key_screen(), code, android_meta(event.mod))
+        return True
+
+    def handle_key(self, key):
+        """Keyboard shortcuts. Returns False to quit."""
+        if key == pygame.K_ESCAPE:
+            if self.show_help:
+                self.show_help = False
+                self.dirty = True
+            elif self.fullscreen:
+                self.toggle_fullscreen()
+            elif self.state == "mirror":
+                self.go_home()
+            else:
+                return False
+            return True
+        if key in (pygame.K_h, pygame.K_F1):
+            self.toggle_help()
+        elif key == pygame.K_F11:
+            self.toggle_fullscreen()
+        elif self.state == "home":
+            if key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                self.start_mirror()
+        elif key == pygame.K_b:
+            self.next_screen()
+        elif key == pygame.K_l:
+            self.toggle_layout()
+        elif key == pygame.K_q:
+            self.next_quality()
+        elif key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4,
+                     pygame.K_KP1, pygame.K_KP2, pygame.K_KP3, pygame.K_KP4):
+            digit = {pygame.K_1: 0, pygame.K_2: 1, pygame.K_3: 2, pygame.K_4: 3,
+                     pygame.K_KP1: 0, pygame.K_KP2: 1, pygame.K_KP3: 2,
+                     pygame.K_KP4: 3}[key]
+            self.set_quality(QUALITY_ORDER[digit])
+        elif key == pygame.K_f:
+            self.toggle_fps()
+        return True
+
+    # -- main loop -------------------------------------------------------
+
+    def run(self):
+        clock = pygame.time.Clock()
+        try:
+            while True:
+                if not self.handle_events():
+                    break
+                if self.state == "mirror":
+                    self.watch_connection()
+                    self.keep_streaming()
+                    self.open_pending()
+                    self.update_pictures()
+                self.draw()
+                # About 250 turns a second while mirroring: new pictures are
+                # shown within 4 ms, without keeping a CPU core busy.
+                clock.tick(250 if self.streaming() else 30)
+        finally:
+            self.save()
+            self.close_streams()
+            self.stop_companion()
+            pygame.quit()
+
+
+def main():
+    global ADB
+    parser = argparse.ArgumentParser(
+        prog="thor_mirror",
+        description=f"{APP} {VERSION}: shows an Android screen on the PC, "
+                    "USB first, Wi-Fi when unplugged.")
+    parser.add_argument("--screen", default=None,
+                        help="main, bottom (second screen, AYN Thor), both, "
+                             "or a screen id from --list-screens (default: last used)")
+    parser.add_argument("--layout", default=None, choices=("stacked", "side"),
+                        help="with --screen both: stacked like on the device, or side by side")
+    parser.add_argument("--quality", default=None, choices=QUALITY_ORDER,
+                        help="smooth, balanced, quality or max (default: last used, "
+                             "else balanced)")
+    parser.add_argument("--sound", default=None, choices=SOUND_MODES,
+                        help="where the sound plays: console, pc or both (default: last used)")
+    parser.add_argument("--control", default=None, choices=("on", "off"),
+                        help="control the console with the PC's mouse and keyboard")
+    parser.add_argument("--start", action="store_true",
+                        help="start mirroring right away, without the menu")
+    parser.add_argument("--list-screens", action="store_true",
+                        help="list the device's screens and quit")
+    parser.add_argument("--usb-bitrate", default=None,
+                        help="video bitrate over USB, for example 30M (overrides the quality)")
+    parser.add_argument("--wifi-bitrate", default=None,
+                        help="video bitrate over Wi-Fi, for example 12M (overrides the quality)")
+    parser.add_argument("--size", default=None,
+                        help="encode the main screen at this size, for example 1280x720")
+    parser.add_argument("--serial", default=None, help="device to use when several are connected")
+    parser.add_argument("--ip", default=None, help="the device's Wi-Fi IP, if it is not found by itself")
+    parser.add_argument("--adb", default=None, help="path of adb.exe")
+    try:
+        args = parser.parse_args()
+    except SystemExit as exc:
+        if exc.code:
+            message("Unknown option. Options:\n\n" + parser.format_usage(), error=True)
+        raise
+
+    ADB = args.adb if args.adb and os.path.isfile(args.adb) else find_adb()
+    if not ADB:
+        message("adb was not found.\n\n"
+                "Put adb.exe, AdbWinApi.dll and AdbWinUsbApi.dll in the same folder "
+                f"as {APP}. They come with the {APP} download, or with Google's "
+                "Android SDK Platform Tools:\n"
+                "https://developer.android.com/tools/releases/platform-tools", error=True)
+        return 1
+    adb("start-server", timeout=15)
+
+    if args.list_screens:
+        serial = find_usb(args.serial) or connect_wifi(args.ip)
+        if not serial:
+            message("Device not found. Plug it in by USB.", error=True)
+            return 1
+        sizes = screen_sizes(serial)
+        lines = []
+        for index, (screen_id, desc) in enumerate(list_screens(serial)):
+            name = "main" if index == 0 else ("bottom" if index == 1 else "")
+            size = "x".join(map(str, sizes[screen_id])) if screen_id in sizes else "?"
+            lines.append(f"{screen_id}  {name}  {size}  {desc}")
+        message("Screens of the device:\n\n" + ("\n".join(lines) or "none found"))
+        return 0
+
+    try:
+        if os.path.getsize(LOG_FILE) > 1_000_000:
+            os.replace(LOG_FILE, LOG_FILE + ".old")
+    except OSError:
+        pass
+    log(f"{APP} {VERSION} - adb: {ADB}")
+    build_key_map()
+    Mirror(args).run()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        details = traceback.format_exc()
+        log("Crash:\n" + details)
+        message(f"{APP} stopped because of an error.\n\n{details.splitlines()[-1]}\n\n"
+                f"Details are in {LOG_FILE}", error=True)
+        sys.exit(1)

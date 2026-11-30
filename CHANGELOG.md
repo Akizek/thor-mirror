@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.6.1] - 2026-11-30
+
+### Changed
+- Both screens are laid out like the AYN Thor: the bottom screen is centered right under the top one, slightly smaller, with a thin hinge gap and a dark body around them.
+- The picture is always recorded at the screen's own size; the quality presets now change the bitrate only.
+- Error messages on screen are shorter; the details go to `thor_mirror.log`.
+
+### Fixed
+- The picture was shrunk inside large black borders with the *Smooth* and *Balanced* presets.
+- Sound capture failed with "No system context": the Android context is now prepared on the console program's main thread.
+- The console build asks you to accept Google's Android SDK license yourself, instead of answering for you.
+
+## [0.6.0] - 2026-11-30
+
+### Added
+- **Sound**: on the console, on the PC (the console is silent), or on both (Android 13+).
+- **Control from the PC**: mouse touches the screen under it (main or bottom), right click = Back, middle click = Home, keyboard keys.
+- `thor-mirror-server.jar`, a small program sent to the console at each connection for sound and control.
+- `build-server.bat` and a **Build console part** button, with portable Java and Android tools.
+
+## [0.4.0] - 2026-11-30
+
+### Added
+- A menu: screen, quality, Start. Buttons over the picture when the mouse moves.
+- **Build the .exe** button when running from the source code.
+
+## [0.3.0] - 2026-11-30
+
+### Added
+- Quality presets (`Q`, `1`–`4`), frame counter (`F`), help (`H`), saved settings.
+
+### Changed
+- Each screen is decoded in its own background thread; only new pictures are drawn.
+
+### Fixed
+- The window was bigger than the screen with Windows display scaling.
+
+## [0.2.0] - 2026-11-30
+
+### Added
+- Both screens at once, stacked or side by side (`B`, `L`).
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- First version: picture over USB, automatic switch to Wi-Fi and back, bottom screen, full screen.
