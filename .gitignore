@@ -19,3 +19,4 @@ build-server/
 thor-mirror-server.jar
 build.log
 build-server.log
+version_info.txt

@@ -39,6 +39,11 @@ KEYS
 - F11        full screen (or double click)
 - Esc        leave full screen, or quit
 
+WINDOWS DEFENDER REMOVED ThorMirror.exe?
+It is a false alert (the program is not signed yet). Add this folder to
+Windows Security > Virus & threat protection > Manage settings > Exclusions,
+then restore the file from Protection history.
+
 WINDOWS SAID "Windows protected your PC"?
 Thor Mirror is not signed (signing costs money). Click "More info",
 then "Run anyway". The source code is public on GitHub.

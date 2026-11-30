@@ -79,6 +79,13 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 
 ## Problèmes fréquents
 
+> [!IMPORTANT]
+> **Windows Defender supprime `ThorMirror.exe`** (par exemple `Behavior:Win32/DefenseEvasion.A!ml`) ? C'est une fausse alerte : Thor Mirror n'est pas encore signé, et il lance adb en arrière-plan et envoie des commandes à ta console, ce que la détection par comportement de Defender peut prendre pour un logiciel malveillant. Tout le code est dans ce dépôt et le paquet est fabriqué par GitHub Actions à partir de lui.
+> 1. *Sécurité Windows › Protection contre les virus et menaces › Gérer les paramètres › Exclusions › Ajouter une exclusion › Dossier*, puis choisis le dossier de Thor Mirror.
+> 2. *Historique de protection* › l'alerte › *Actions › Restaurer*.
+>
+> Signaler le fichier à Microsoft aide à retirer l'alerte pour tout le monde : [envoyer le fichier](https://www.microsoft.com/wdsi/filesubmission).
+
 | Problème | Essaie |
 |---|---|
 | « Device not found » | Branche en USB avec un câble **de données** et accepte la demande de débogage sur la console. |

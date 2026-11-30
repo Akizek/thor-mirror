@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)

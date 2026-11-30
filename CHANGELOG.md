@@ -2,6 +2,14 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.2] - 2026-11-30
+
+### Changed
+- The Windows package is built with a PyInstaller launcher compiled from source and carries version information (product name, author, version), to reduce false antivirus alerts such as `Behavior:Win32/DefenseEvasion.A!ml`.
+
+### Added
+- A "Windows Defender blocks Thor Mirror" section in the README.
+
 ## [0.6.1] - 2026-11-30
 
 ### Changed

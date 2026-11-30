@@ -105,6 +105,13 @@ Some apps forbid capturing their sound: they stay silent on the PC.
 
 ## Troubleshooting
 
+> [!IMPORTANT]
+> **Windows Defender removes `ThorMirror.exe`** (for example `Behavior:Win32/DefenseEvasion.A!ml`)? This is a false alert: Thor Mirror is not code-signed yet, and it starts adb in the background and sends commands to your console, which Defender's behavior detection can mistake for malware. All the code is in this repository and the package is built by GitHub Actions from it.
+> 1. *Windows Security › Virus & threat protection › Manage settings › Exclusions › Add an exclusion › Folder*, and pick the Thor Mirror folder.
+> 2. *Protection history* › the alert › *Actions › Restore*.
+>
+> Reports to Microsoft help remove the false alert for everyone: [submit the file](https://www.microsoft.com/wdsi/filesubmission) as a software developer or user.
+
 | Problem | Try |
 |---|---|
 | "Device not found" | Plug it in by USB with a **data** cable and accept the USB debugging prompt on the console. |
