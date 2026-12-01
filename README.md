@@ -85,6 +85,7 @@ not copyrighted art), then remove this comment block:
 | `L` | Both screens: stacked › side by side › Thor view |
 | `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
 | `F` | Frame counter |
+| `T` | Thor view: set up the bottom buttons (control off) |
 | `H` / `F1` | Help |
 
 With **Control: on**, the keyboard goes to the console, except `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
@@ -151,6 +152,8 @@ Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › T
 ### Thor view
 
 With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror draws the console like the AYN Thor and reads its buttons live with Android's `getevent` tool (no extra install): X/Y/A/B in their colours, the D-pad, both sticks with their light rings, L1/R1 in front and L2/R2 behind, the two small buttons at the bottom corners of the bottom screen and the main menu button. Pressed buttons light up with a ripple, the sticks move and the analog triggers fill up. It works over USB and Wi-Fi.
+
+**Set up buttons:** the three buttons at the bottom (two small ones in the corners and the main one in the middle) send different codes depending on the console's firmware. The first time, click **Set up buttons** at the top of the window (or press `T`) and press each button when it is circled in gold. Thor Mirror remembers them (`Space` skips a button, `Esc` cancels).
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 

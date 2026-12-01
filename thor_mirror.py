@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -617,8 +617,10 @@ class PadWatcher:
     """Reads the console's buttons and sticks with getevent (background thread).
     The main thread reads .pressed, .sticks, .triggers and .ripples."""
 
-    def __init__(self, serial):
+    def __init__(self, serial, custom=None):
         self.serial = serial
+        self.custom = dict(custom or {})    # codes taught with "Set up buttons"
+        self.learner = None                 # set while teaching: gets (device, code)
         self.proc = None
         self.alive = True
         self.lock = threading.Lock()
@@ -660,17 +662,29 @@ class PadWatcher:
         """One getevent line: EV_KEY / EV_ABS events of the gamepad."""
         info = self.devices.get(device, {})
         if kind in ("EV_KEY", "0001"):
-            name = PAD_KEYS.get(code)
-            if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
-                name = PAD_CODES.get(int(code, 16))
-            if name is None:
-                if code not in self.unknown and code.startswith("BTN"):
-                    self.unknown.add(code)
-                    log(f"Buttons: no place in the view for {code} ({device})")
-                return
             if value == "REPEAT" or value == "00000002":
                 return
             down = value in ("DOWN", "00000001")
+            learner = self.learner
+            if learner is not None:
+                if down:
+                    learner(device, code)
+                return
+            name = self.custom.get(f"{device} {code}") or self.custom.get(code)
+            if name is None:
+                name = PAD_KEYS.get(code)
+            if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
+                name = PAD_CODES.get(int(code, 16))
+            if name is None:
+                if code not in self.unknown:
+                    self.unknown.add(code)
+                    log(f"Buttons: no place in the view for {code} ({device})")
+                return
+            if down:
+                log_once = (device, code)
+                if log_once not in self.unknown:
+                    self.unknown.add(log_once)
+                    log(f"Buttons: {code} ({device}) -> {name}")
             self.set_button(name, down)
         elif kind in ("EV_ABS", "0003") and info.get("gamepad"):
             self.handle_axis(info, code, signed32(value))
@@ -769,6 +783,13 @@ FACE_BUTTONS = {
     "east": ("A", (220, 65, 65)),
     "south": ("B", (235, 185, 45)),
 }
+
+# "Set up buttons": the buttons whose codes differ from one console to another.
+TEACH_STEPS = [
+    ("select", "the small button at the BOTTOM LEFT of the lower screen"),
+    ("start", "the small button at the BOTTOM RIGHT of the lower screen"),
+    ("menu", "the MAIN button in the middle, at the very bottom"),
+]
 
 
 def thor_controls(g):
@@ -1277,6 +1298,8 @@ class Mirror:
         self.pad_retry = 0.0
         self.pad_seen = 0.0
         self.pad_fonts = {}
+        self.teach = None               # "Set up buttons" in progress
+        self.teach_lock = threading.Lock()
         self.last_anim = 0.0
         self.quality = args.quality or self.settings.get("quality", "balanced")
         if self.quality not in QUALITIES:
@@ -1880,6 +1903,8 @@ class Mirror:
         if self.screen_choice == "both":
             items.append((f"Layout: {LAYOUT_NAMES[self.layout]}", self.toggle_layout,
                           self.layout == "thor"))
+            if self.layout == "thor":
+                items.append(("Set up buttons", self.start_teach, bool(self.teach)))
         items += [(f"Sound: {SOUND_NAMES[self.sound]}", self.next_sound, False),
                   ("Control: on" if self.control else "Control: off",
                    lambda: self.set_control(not self.control), self.control),
@@ -2006,6 +2031,7 @@ class Mirror:
             "B                  main screen / bottom screen / both",
             "L                  both screens: stacked / side by side / Thor view",
             "F                  frame counter",
+            "T                  Thor view: set up the bottom buttons  (control off)",
             "F11 or double click     full screen",
             "Esc                back to the menu",
             "",
@@ -2039,6 +2065,7 @@ class Mirror:
             if self.pad:
                 self.pad.stop()
                 self.pad = None
+            self.teach = None
             return
         if self.pad and self.pad.serial == self.serial and self.pad.alive:
             return
@@ -2046,13 +2073,136 @@ class Mirror:
             return
         if self.pad:
             self.pad.stop()
-        self.pad = PadWatcher(self.serial)
+        if self.pad is None and not self.settings.get("pad_keys"):
+            self.toast("Bottom buttons light the wrong place? Click 'Set up buttons' "
+                       "at the top (or press T)", 6)
+        self.pad = PadWatcher(self.serial, self.settings.get("pad_keys"))
+        if self.teach:
+            self.pad.learner = self.on_learn
         self.pad_retry = time.monotonic() + 5
 
     def stop_pad(self):
         if self.pad:
             self.pad.stop()
             self.pad = None
+
+    # -- "Set up buttons": press each bottom button once ----------------------
+
+    def start_teach(self):
+        if not self.wants_pad():
+            self.toast("Set up buttons works in Both screens > Thor view")
+            return
+        self.ensure_pad()
+        with self.teach_lock:
+            self.teach = {"step": 0, "found": {}, "until": 0.0}
+        if self.pad:
+            self.pad.learner = self.on_learn
+        self.show_help = False
+        self.dirty = True
+
+    def on_learn(self, device, code):
+        """Button reader thread: a key went down while teaching. Every code
+        that arrives within 0.3 s belongs to the same button."""
+        now = time.monotonic()
+        with self.teach_lock:
+            teach = self.teach
+            if not teach or teach["step"] >= len(TEACH_STEPS):
+                return
+            if now > teach["until"]:
+                if teach["until"] and now < teach["until"] + 0.3:
+                    return                              # bounce of the last one
+                if teach["until"]:
+                    teach["step"] += 1
+                    if teach["step"] >= len(TEACH_STEPS):
+                        return
+                teach["until"] = now + 0.3
+            name = TEACH_STEPS[teach["step"]][0]
+            teach["found"].setdefault(name, [])
+            if (device, code) not in teach["found"][name]:
+                teach["found"][name].append((device, code))
+        log(f"Buttons: taught {code} ({device}) -> {name}")
+        self.dirty = True
+
+    def teach_tick(self):
+        """Main loop: moves to the next step once a press is complete."""
+        with self.teach_lock:
+            teach = self.teach
+            if not teach:
+                return
+            if teach["until"] and time.monotonic() > teach["until"] + 0.3:
+                teach["step"] += 1
+                teach["until"] = 0.0
+                self.dirty = True
+            done = teach["step"] >= len(TEACH_STEPS)
+        if done:
+            self.finish_teach()
+
+    def skip_teach_step(self):
+        with self.teach_lock:
+            if self.teach:
+                self.teach["step"] += 1
+                self.teach["until"] = 0.0
+        self.dirty = True
+
+    def cancel_teach(self):
+        self.teach = None
+        if self.pad:
+            self.pad.learner = None
+        self.toast("Set up buttons: cancelled")
+
+    def finish_teach(self):
+        with self.teach_lock:
+            found = self.teach["found"] if self.teach else {}
+            self.teach = None
+        if self.pad:
+            self.pad.learner = None
+        if not found:
+            self.toast("Set up buttons: nothing was pressed, nothing changed")
+            return
+        uses, exact = {}, {}
+        for name, codes in found.items():
+            for device, code in codes:
+                uses.setdefault(code, set()).add(name)
+                exact.setdefault((device, code), set()).add(name)
+        taught = {k: v for k, v in (self.settings.get("pad_keys") or {}).items()
+                  if v not in found}
+        for name, codes in found.items():
+            # a button that also sends a code of another button: keep only
+            # the codes that are its own, when it has some
+            own = [dc for dc in codes if len(exact[dc]) == 1] or codes
+            for device, code in own:
+                # the same code from two buttons: tell them apart by device
+                key = f"{device} {code}" if len(uses[code]) > 1 else code
+                taught[key] = name
+        self.settings["pad_keys"] = taught
+        save_settings(self.settings)
+        if self.pad:
+            self.pad.custom = dict(taught)
+        log(f"Buttons: saved {taught}")
+        self.toast("Buttons saved: try them!", 3.5)
+
+    def draw_teach(self, controls, g, s, ox, oy):
+        teach = self.teach
+        if not teach or teach["step"] >= len(TEACH_STEPS):
+            return
+        name, where = TEACH_STEPS[teach["step"]]
+        control = controls.get(name)
+        if control:
+            kind, x, y, size, _ = control
+            base_r = (size if isinstance(size, (int, float)) else max(size) / 2) * s
+            pulse = (time.monotonic() * 1.6) % 1.0
+            radius = int(base_r * (1.4 + 0.8 * pulse))
+            ring = pygame.Surface((radius * 2 + 6, radius * 2 + 6), pygame.SRCALPHA)
+            pygame.draw.circle(ring, (*ACCENT, int(230 * (1 - pulse))), (radius + 3, radius + 3),
+                               radius, max(2, int(3 * s + 1)))
+            at = (int(ox + x * s), int(oy + y * s))
+            self.window.blit(ring, ring.get_rect(center=at))
+            pygame.draw.circle(self.window, ACCENT, at, int(base_r * 1.3), max(2, int(2 * s + 1)))
+        step = teach["step"] + 1
+        win_w, win_h = self.window.get_size()
+        self.text_box(f"Set up buttons ({step}/{len(TEACH_STEPS)}) - on the console, press {where}",
+                      win_w // 2, 90)
+        self.text_center("Space: skip this one     Esc: cancel", 130, self.small, TEXT)
 
     def pad_font(self, size):
         size = max(9, int(size))
@@ -2216,9 +2366,12 @@ class Mirror:
             pygame.draw.circle(ring, (*colour, alpha), (radius + 2, radius + 2), radius,
                                max(2, int(4 * s * (1 - progress) + 1)))
             self.window.blit(ring, ring.get_rect(center=pt(x, y)))
+        self.draw_teach(controls, g, s, ox, oy)
 
     def pad_animating(self):
         """True while something in the Thor view moves (redraw needed)."""
+        if self.teach:
+            return True
         if not self.pad:
             return False
         last = self.pad.last_event
@@ -2374,6 +2527,11 @@ class Mirror:
                 self.mouse_down(event)
             elif event.type == pygame.MOUSEBUTTONUP:
                 self.mouse_up(event)
+            elif event.type == pygame.KEYDOWN and self.teach:
+                if event.key == pygame.K_ESCAPE:
+                    self.cancel_teach()
+                elif event.key == pygame.K_SPACE:
+                    self.skip_teach_step()
             elif event.type == pygame.KEYDOWN:
                 if self.forward_key(event, 0):
                     continue
@@ -2452,6 +2610,8 @@ class Mirror:
             self.set_quality(QUALITY_ORDER[digit])
         elif key == pygame.K_f:
             self.toggle_fps()
+        elif key == pygame.K_t:
+            self.start_teach()
         return True
 
     # -- main loop -------------------------------------------------------
@@ -2469,6 +2629,7 @@ class Mirror:
                     self.open_pending()
                     self.update_pictures()
                 self.ensure_pad()
+                self.teach_tick()
                 self.draw()
                 # About 250 turns a second while mirroring: new pictures are
                 # shown within 4 ms, without keeping a CPU core busy.

@@ -70,6 +70,7 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | `L` | Les deux écrans : superposés › côte à côte › vue Thor |
 | `Q` · `1`–`4` | Qualité : suivante · Smooth / Balanced / Quality / Max |
 | `F` | Compteur d'images |
+| `T` | Vue Thor : régler les boutons du bas (contrôle désactivé) |
 | `H` / `F1` | Aide |
 
 Avec le **contrôle activé**, le clavier va à la console, sauf `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
@@ -109,6 +110,8 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 ### Vue Thor
 
 Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirror dessine la console comme l'AYN Thor et lit ses boutons en direct avec l'outil `getevent` d'Android (rien à installer en plus) : X/Y/A/B dans leurs couleurs, la croix, les deux sticks avec leurs anneaux lumineux, L1/R1 devant et L2/R2 derrière, les deux petits boutons aux coins bas de l'écran du bas et le bouton de menu principal. Les boutons appuyés s'allument avec une onde, les sticks bougent et les gâchettes analogiques se remplissent. Ça marche en USB et en Wi-Fi.
+
+**Set up buttons :** les trois boutons du bas (les deux petits dans les coins et le principal au milieu) envoient des codes différents selon le firmware de la console. La première fois, clique sur **Set up buttons** en haut de la fenêtre (ou appuie sur `T`) puis appuie sur chaque bouton quand il est entouré en doré. Thor Mirror s'en souvient (`Espace` passe un bouton, `Échap` annule).
 
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 
