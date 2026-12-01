@@ -30,6 +30,10 @@ SOUND AND CONTROL
   keyboard = keys of the console. F11 and Esc stay with Thor Mirror.
 - Keep thor-mirror-server.jar next to ThorMirror.exe.
 
+CLIPBOARD
+- With control on: Ctrl+V pastes the PC's text on the console; text copied
+  on the console goes to the PC's clipboard.
+
 KEYS
 - Q or 1-4  quality: Smooth / Balanced / Quality / Max
 - F          frame rate counter

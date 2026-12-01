@@ -8,12 +8,14 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Touch and key events from the PC, injected on the chosen screen.
@@ -22,11 +24,23 @@ import java.lang.reflect.Method;
  *   TOUCH: 1, action (0 down, 1 up, 2 move), screen (0 main, 1 second),
  *          x (u16, 0..65535 across the screen), y (u16)
  *   KEY:   2, action (0 down, 1 up), screen, keycode (i32), meta state (i32)
+ *   PASTE: 3, screen, length (i32), UTF-8 text
+ *          -> puts the text in the console's clipboard and pastes it
+ *
+ * And from the console to the PC, after the "OK" line:
+ *   CLIPBOARD: 1, length (i32), UTF-8 text  (something was copied on the console)
  */
 final class Control {
 
     private static final int TYPE_TOUCH = 1;
     private static final int TYPE_KEY = 2;
+    private static final int TYPE_PASTE = 3;
+    private static final int TO_PC_CLIPBOARD = 1;
+    private static final int KEYCODE_PASTE = 279;
+    private static final int MAX_TEXT = 1 << 20;
+
+    /** Text the PC put in the clipboard: not sent back to the PC. */
+    private static volatile String fromPc;
     private static final int INJECT_ASYNC = 0;
 
     private static Object inputManager;
@@ -48,6 +62,7 @@ final class Control {
         System.out.println("INFO control started, screens: " + displays.length);
         DataInputStream in = new DataInputStream(rawIn);
         long[] downTime = new long[2];
+        Thread watcher = watchClipboard(out);
         try {
             while (true) {
                 int type = in.readUnsignedByte();
@@ -63,12 +78,88 @@ final class Control {
                     int keycode = in.readInt();
                     int meta = in.readInt();
                     key(displays, action, screen, keycode, meta);
+                } else if (type == TYPE_PASTE) {
+                    int screen = in.readUnsignedByte();
+                    int length = in.readInt();
+                    if (length < 0 || length > MAX_TEXT) {
+                        throw new IOException("text too long: " + length);
+                    }
+                    byte[] bytes = new byte[length];
+                    in.readFully(bytes);
+                    paste(displays, screen, new String(bytes, StandardCharsets.UTF_8));
                 } else {
                     throw new IOException("unknown message " + type);
                 }
             }
         } catch (EOFException closed) {
             // the PC closed the connection
+        } finally {
+            watcher.interrupt();
+        }
+    }
+
+    /** Sends what is copied on the console to the PC (checked twice a second). */
+    private static Thread watchClipboard(final OutputStream out) {
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String last = Clipboard.getText();    // not the old content
+                while (!Thread.currentThread().isInterrupted()) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    String text = Clipboard.getText();
+                    if (text == null || text.equals(last)) {
+                        continue;
+                    }
+                    last = text;
+                    if (text.equals(fromPc)) {
+                        continue;                      // it came from the PC
+                    }
+                    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                    if (bytes.length > MAX_TEXT) {
+                        continue;
+                    }
+                    try {
+                        synchronized (out) {
+                            DataOutputStream data = new DataOutputStream(out);
+                            data.writeByte(TO_PC_CLIPBOARD);
+                            data.writeInt(bytes.length);
+                            data.write(bytes);
+                            data.flush();
+                        }
+                    } catch (IOException closed) {
+                        return;
+                    }
+                }
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    /** Puts the text in the console's clipboard and pastes it. If the clipboard
+     *  cannot be set, types the text instead (letters the keyboard map knows). */
+    private static void paste(int[] displays, int screen, String text) {
+        if (Clipboard.setText(text)) {
+            fromPc = text;
+            key(displays, 0, screen, KEYCODE_PASTE, 0);
+            key(displays, 1, screen, KEYCODE_PASTE, 0);
+            return;
+        }
+        KeyCharacterMap map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        int displayId = displayFor(displays, screen);
+        for (char c : text.toCharArray()) {
+            KeyEvent[] events = map.getEvents(new char[]{c});
+            if (events == null) {
+                continue;                          // no key for this letter
+            }
+            for (KeyEvent event : events) {
+                inject(event, displayId);
+            }
         }
     }
 

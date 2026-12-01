@@ -40,10 +40,17 @@ not copyrighted art), then remove this comment block:
 |---|---|
 | 🔌 **USB first, Wi-Fi when unplugged** | Switches by itself in a few seconds, both ways. Wi-Fi is set up for you while the cable is in. |
 | 🖥️ **Main, bottom or both screens** | Both screens drawn like the device: the bottom screen centered under the top one. Or side by side. |
+| 🎮 **Thor view** | The whole console on your PC: its buttons light up and its sticks move as you play. Great for videos and streams. |
 | 🔊 **Sound where you want it** | On the console, on the PC (the console goes silent), or on both. |
 | 🖱️ **Control from the PC** | Mouse = touch on the screen under it, right click = Back, middle click = Home, keyboard = keys. |
+| 📋 **Shared clipboard** | `Ctrl+V` pastes the PC's text on the console; what you copy on the console lands in the PC's clipboard. |
 | 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A frame counter shows the fluidity. |
 | 🪟 **Simple app** | A menu, then buttons over the picture when you move the mouse. Fits screens with Windows scaling. Remembers your choices. |
+
+<p align="center">
+  <img src="docs/thor-view.png" width="420" alt="Thor view: the whole console, with the pressed buttons lit up">
+  <br><em>Thor view (illustration with simulated presses)</em>
+</p>
 
 ## Download
 
@@ -75,12 +82,16 @@ not copyrighted art), then remove this comment block:
 | `F11` / double click | Full screen |
 | `Esc` | Leave full screen, back to the menu, or quit |
 | `B` | Main screen › bottom screen › both screens |
-| `L` | Both screens: stacked or side by side |
+| `L` | Both screens: stacked › side by side › Thor view |
 | `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
 | `F` | Frame counter |
 | `H` / `F1` | Help |
 
-With **Control: on**, the keyboard goes to the console, except `F11` and `Esc`.
+With **Control: on**, the keyboard goes to the console, except `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
+
+### Clipboard
+
+- **Copy and paste** (needs *Control: on*): `Ctrl+V` in the window pastes the PC's text on the console. Text you copy on the console goes to the PC's clipboard by itself.
 
 ### Quality presets
 
@@ -128,7 +139,7 @@ Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › T
 | Option | What it does |
 |---|---|
 | `--screen main\|bottom\|both` | Screen to show |
-| `--layout stacked\|side` | Layout of both screens |
+| `--layout stacked\|side\|thor` | Layout of both screens (`thor`: the whole console with its buttons) |
 | `--quality smooth\|balanced\|quality\|max` | Quality preset |
 | `--sound console\|pc\|both` | Where the sound plays |
 | `--control on\|off` | Control from the PC |
@@ -137,7 +148,13 @@ Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › T
 | `--serial <serial>` · `--ip <ip>` · `--adb <path>` | Pick a device, its Wi-Fi IP, or adb |
 | `--list-screens` | List the console's screens |
 
-## Limits (version 0.6)
+### Thor view
+
+With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror draws the console like the AYN Thor and reads its buttons live with Android's `getevent` tool (no extra install): X/Y/A/B in their colours, the D-pad, both sticks with their light rings, L1/R1 in front and L2/R2 behind, the two small buttons at the bottom corners of the bottom screen and the main menu button. Pressed buttons light up with a ripple, the sticks move and the analog triggers fill up. It works over USB and Wi-Fi.
+
+If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
+
+## Limits (version 0.7)
 
 - The picture comes from Android's own recorder: it restarts every 3 minutes (a short freeze is possible), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
 - Control: one finger (no pinch yet), keyboard keys; no gamepad yet.

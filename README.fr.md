@@ -25,10 +25,17 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 |---|---|
 | 🔌 **USB d'abord, Wi-Fi quand on débranche** | Bascule toute seule en quelques secondes, dans les deux sens. Le Wi-Fi se configure pendant que le câble est branché. |
 | 🖥️ **Écran principal, du bas ou les deux** | Les deux écrans comme sur la console : celui du bas centré sous celui du haut. Ou côte à côte. |
+| 🎮 **Vue Thor** | Toute la console sur ton PC : ses boutons s'allument et ses sticks bougent quand tu joues. Idéal pour les vidéos et les streams. |
 | 🔊 **Le son où tu veux** | Sur la console, sur le PC (la console se tait), ou les deux. |
 | 🖱️ **Contrôle depuis le PC** | Souris = toucher l'écran, clic droit = Retour, clic molette = Accueil, clavier = touches. |
+| 📋 **Presse-papiers partagé** | `Ctrl+V` colle le texte du PC sur la console ; ce que tu copies sur la console arrive dans le presse-papiers du PC. |
 | 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un compteur affiche la fluidité. |
 | 🪟 **Application simple** | Un menu, puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
+
+<p align="center">
+  <img src="docs/thor-view.png" width="420" alt="Vue Thor : toute la console, avec les boutons appuyés allumés">
+  <br><em>Vue Thor (illustration avec des appuis simulés)</em>
+</p>
 
 ## Télécharger
 
@@ -60,12 +67,16 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | `F11` / double-clic | Plein écran |
 | `Échap` | Quitter le plein écran, revenir au menu, ou fermer |
 | `B` | Écran principal › écran du bas › les deux |
-| `L` | Les deux écrans : superposés ou côte à côte |
+| `L` | Les deux écrans : superposés › côte à côte › vue Thor |
 | `Q` · `1`–`4` | Qualité : suivante · Smooth / Balanced / Quality / Max |
 | `F` | Compteur d'images |
 | `H` / `F1` | Aide |
 
-Avec le **contrôle activé**, le clavier va à la console, sauf `F11` et `Échap`.
+Avec le **contrôle activé**, le clavier va à la console, sauf `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
+
+### Presse-papiers
+
+- **Copier-coller** (il faut le *contrôle activé*) : `Ctrl+V` dans la fenêtre colle le texte du PC sur la console. Le texte que tu copies sur la console arrive tout seul dans le presse-papiers du PC.
 
 ### Son
 
@@ -95,7 +106,13 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 | Fenêtre trop grande ou floue | Supprime `settings.json` à côté de l'application. |
 | Autre chose | Ouvre une [issue](../../issues/new/choose) avec le fichier `thor_mirror.log` (à côté de l'application). |
 
-## Limites (version 0.6)
+### Vue Thor
+
+Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirror dessine la console comme l'AYN Thor et lit ses boutons en direct avec l'outil `getevent` d'Android (rien à installer en plus) : X/Y/A/B dans leurs couleurs, la croix, les deux sticks avec leurs anneaux lumineux, L1/R1 devant et L2/R2 derrière, les deux petits boutons aux coins bas de l'écran du bas et le bouton de menu principal. Les boutons appuyés s'allument avec une onde, les sticks bougent et les gâchettes analogiques se remplissent. Ça marche en USB et en Wi-Fi.
+
+Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
+
+## Limites (version 0.7)
 
 - L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (court figement possible) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
 - Contrôle : un doigt (pas encore de pincement), touches du clavier ; pas encore de manette.

@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.6.2"
+VERSION = "0.8.0"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -86,6 +86,8 @@ QUALITY_ORDER = ["smooth", "balanced", "quality", "max"]
 
 SCREEN_MODES = ("main", "bottom", "both")
 SOUND_MODES = ("console", "pc", "both")
+LAYOUTS = ("stacked", "side", "thor")
+LAYOUT_NAMES = {"stacked": "Stacked", "side": "Side by side", "thor": "Thor view"}
 SOUND_NAMES = {"console": "console", "pc": "PC", "both": "console + PC"}
 SCREEN_NAMES = {"main": "main screen", "bottom": "bottom screen", "both": "both screens"}
 
@@ -468,6 +470,14 @@ def layout_boxes(sizes, win_w, win_h, layout):
     (top screen above bottom screen) or side by side."""
     if len(sizes) == 1:
         return [fit(sizes[0][0], sizes[0][1], win_w, win_h)]
+    if layout == "thor":
+        g, scale, ox, oy = thor_frame(sizes, win_w, win_h)
+        boxes = []
+        for key in ("screen1", "screen2"):
+            x, y, w, h = g[key]
+            boxes.append((max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2),
+                          int(ox + x * scale), int(oy + y * scale)))
+        return boxes
     (w1, h1), (w2, h2) = sizes[0], sizes[1]
     w2, h2 = w2 * BOTTOM_SCALE, h2 * BOTTOM_SCALE
     gap = h1 * GAP
@@ -534,6 +544,351 @@ def initial_window_size(saved, content_ratio):
             return w, h
     w, h, _, _ = fit(content_ratio, 1.0, int(desk_w * 0.8), int(desk_h * 0.8))
     return max(480, w), max(300, h)
+
+
+# ------------------------------------------------------ console buttons ---
+#
+# The "Thor view" shows the console's own buttons lighting up as you press
+# them. Android's built-in "getevent" tool prints every button and stick
+# event of the console's input devices; Thor Mirror runs it through adb, so
+# nothing is installed on the console.
+
+# Linux input names (as "getevent -l" prints them) -> button in the view.
+# Face buttons are named by their POSITION on the console. On the AYN Thor the
+# letters are B (bottom), A (right), X (top), Y (left). Like many gamepads,
+# the Thor reports its left button (Y) with the code of BTN_X / BTN_NORTH and
+# its top button (X) with BTN_Y / BTN_WEST, so those two are crossed here.
+PAD_KEYS = {
+    "BTN_A": "south", "BTN_SOUTH": "south", "BTN_GAMEPAD": "south",
+    "BTN_B": "east", "BTN_EAST": "east",
+    "BTN_X": "west", "BTN_NORTH": "west",
+    "BTN_Y": "north", "BTN_WEST": "north",
+    "BTN_TL": "l1", "BTN_TR": "r1", "BTN_TL2": "l2", "BTN_TR2": "r2",
+    "BTN_SELECT": "select", "BTN_START": "start", "BTN_MODE": "menu",
+    "BTN_THUMBL": "l3", "BTN_THUMBR": "r3",
+    "BTN_DPAD_UP": "up", "BTN_DPAD_DOWN": "down",
+    "BTN_DPAD_LEFT": "left", "BTN_DPAD_RIGHT": "right",
+    "KEY_UP": "up", "KEY_DOWN": "down", "KEY_LEFT": "left", "KEY_RIGHT": "right",
+    "KEY_BACK": "select", "KEY_HOMEPAGE": "menu", "KEY_HOME": "menu",
+    "KEY_MENU": "start",
+}
+# The same buttons by number, for when getevent prints no names.
+PAD_CODES = {
+    0x130: "south", 0x131: "east", 0x133: "west", 0x134: "north",
+    0x136: "l1", 0x137: "r1", 0x138: "l2", 0x139: "r2",
+    0x13a: "select", 0x13b: "start", 0x13c: "menu",
+    0x13d: "l3", 0x13e: "r3",
+    0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right",
+    0x9e: "select", 0xac: "menu", 0x8b: "start",
+}
+PAD_EVENT = re.compile(r"(/dev/input/event\d+):\s+(\w+)\s+(\w+)\s+(\w+)")
+PAD_RANGE = re.compile(r"(ABS_\w+|00[0-9a-f]{2})\s*:\s*value (-?\d+), min (-?\d+), max (-?\d+)")
+
+
+def parse_pad_devices(text):
+    """'getevent -lp' -> {device path: {"gamepad": bool, "ranges": {axis: (min, max)}}}"""
+    devices = {}
+    current = None
+    for line in text.splitlines():
+        match = re.search(r"add device \d+: (/dev/input/event\d+)", line)
+        if match:
+            current = {"gamepad": False, "ranges": {}, "text": ""}
+            devices[match.group(1)] = current
+            continue
+        if current is None:
+            continue
+        current["text"] += line + "\n"
+        for axis, _value, low, high in PAD_RANGE.findall(line):
+            current["ranges"][axis] = (int(low), int(high))
+    for device in devices.values():
+        text = device.pop("text")
+        device["gamepad"] = any(name in text for name in (
+            "BTN_GAMEPAD", "BTN_SOUTH", "BTN_A ", "BTN_TL", "ABS_HAT0X", "0130"))
+        device["right_rx"] = "ABS_RX" in device["ranges"]
+    return devices
+
+
+def signed32(text):
+    value = int(text, 16)
+    return value - (1 << 32) if value >= (1 << 31) else value
+
+
+class PadWatcher:
+    """Reads the console's buttons and sticks with getevent (background thread).
+    The main thread reads .pressed, .sticks, .triggers and .ripples."""
+
+    def __init__(self, serial):
+        self.serial = serial
+        self.proc = None
+        self.alive = True
+        self.lock = threading.Lock()
+        self.pressed = {}           # button -> True while held
+        self.changed = {}           # button -> time of the last change
+        self.sticks = {"l": [0.0, 0.0], "r": [0.0, 0.0]}
+        self.triggers = {"l2": 0.0, "r2": 0.0}
+        self.ripples = []           # (button, start time)
+        self.devices = {}
+        self.unknown = set()
+        self.last_event = 0.0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            self.devices = parse_pad_devices(
+                adb("-s", self.serial, "shell", "getevent -lp", timeout=10))
+            pads = [path for path, d in self.devices.items() if d["gamepad"]]
+            log(f"Buttons: gamepad devices {pads or 'not found'}")
+            # -tt: a terminal on the console side, so each event comes at once
+            # instead of waiting in a buffer.
+            self.proc = subprocess.Popen(
+                [ADB, "-s", self.serial, "shell", "-tt", "getevent", "-lq"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            for raw in self.proc.stdout:
+                if not self.alive:
+                    break
+                line = raw.decode("utf-8", "replace").strip()
+                match = PAD_EVENT.match(line)
+                if match:
+                    self.handle(*match.groups())
+        except Exception as exc:
+            log(f"Buttons: {exc}")
+        finally:
+            self.alive = False
+
+    def handle(self, device, kind, code, value):
+        """One getevent line: EV_KEY / EV_ABS events of the gamepad."""
+        info = self.devices.get(device, {})
+        if kind in ("EV_KEY", "0001"):
+            name = PAD_KEYS.get(code)
+            if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
+                name = PAD_CODES.get(int(code, 16))
+            if name is None:
+                if code not in self.unknown and code.startswith("BTN"):
+                    self.unknown.add(code)
+                    log(f"Buttons: no place in the view for {code} ({device})")
+                return
+            if value == "REPEAT" or value == "00000002":
+                return
+            down = value in ("DOWN", "00000001")
+            self.set_button(name, down)
+        elif kind in ("EV_ABS", "0003") and info.get("gamepad"):
+            self.handle_axis(info, code, signed32(value))
+
+    def set_button(self, name, down):
+        now = time.monotonic()
+        with self.lock:
+            if self.pressed.get(name, False) == down:
+                return
+            self.pressed[name] = down
+            self.changed[name] = now
+            if down:
+                self.ripples.append((name, now))
+            self.last_event = now
+
+    def handle_axis(self, info, code, value):
+        low, high = info["ranges"].get(code, (-32768, 32767))
+        span = max(1, high - low)
+        centered = max(-1.0, min(1.0, (value - (low + high) / 2) / (span / 2)))
+        if abs(centered) < 0.08:
+            centered = 0.0
+        amount = max(0.0, min(1.0, (value - low) / span))
+        now = time.monotonic()
+        if code == "ABS_HAT0X":
+            self.set_button("left", value < 0)
+            self.set_button("right", value > 0)
+            return
+        if code == "ABS_HAT0Y":
+            self.set_button("up", value < 0)
+            self.set_button("down", value > 0)
+            return
+        right_rx = info.get("right_rx", False)
+        with self.lock:
+            if code == "ABS_X":
+                self.sticks["l"][0] = centered
+            elif code == "ABS_Y":
+                self.sticks["l"][1] = centered
+            elif code == "ABS_RX" or (code == "ABS_Z" and not right_rx):
+                self.sticks["r"][0] = centered
+            elif code == "ABS_RY" or (code == "ABS_RZ" and not right_rx):
+                self.sticks["r"][1] = centered
+            elif code in ("ABS_BRAKE",) or (code == "ABS_Z" and right_rx):
+                self.triggers["l2"] = amount
+            elif code in ("ABS_GAS",) or (code == "ABS_RZ" and right_rx):
+                self.triggers["r2"] = amount
+            else:
+                return
+            self.last_event = now
+
+    def snapshot(self):
+        """A copy for drawing; old ripples are dropped."""
+        now = time.monotonic()
+        with self.lock:
+            self.ripples = [(n, t) for n, t in self.ripples if now - t < 0.6]
+            return (dict(self.pressed), dict(self.changed),
+                    {k: tuple(v) for k, v in self.sticks.items()},
+                    dict(self.triggers), list(self.ripples), self.last_event)
+
+    def stop(self):
+        self.alive = False
+        if self.proc:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------- the Thor view ---
+
+def thor_geometry(sizes):
+    """The whole console in 'top screen pixels': body, screens, controls."""
+    (w1, h1), (w2, h2) = sizes
+    w2, h2 = w2 * BOTTOM_SCALE, h2 * BOTTOM_SCALE
+    pad = 0.04 * h1
+    side = max(0.24 * h1, (w1 + 2 * pad - w2) / 2)    # room for the controls
+    width = max(w1 + 2 * pad, w2 + 2 * side)
+    side = (width - w2) / 2
+    top_h = h1 + 2 * pad
+    hinge = 0.035 * h1
+    bottom_y = top_h + hinge
+    row_h = 0.12 * h1                                 # the main button's row
+    bottom_h = h2 + 2 * pad + row_h
+    return {
+        "W": width, "H": bottom_y + bottom_h, "pad": pad, "side": side,
+        "top": (0, 0, width, top_h), "bottom": (0, bottom_y, width, bottom_h),
+        "screen1": ((width - w1) / 2, pad, w1, h1),
+        "screen2": (side, bottom_y + pad, w2, h2),
+        "h1": h1, "bottom_y": bottom_y, "w2": w2, "h2": h2, "row_h": row_h,
+    }
+
+
+# Face buttons: position -> (letter on the AYN Thor, colour)
+FACE_BUTTONS = {
+    "north": ("X", (70, 120, 230)),
+    "west": ("Y", (60, 175, 95)),
+    "east": ("A", (220, 65, 65)),
+    "south": ("B", (235, 185, 45)),
+}
+
+
+def thor_controls(g):
+    """Where each control is drawn, like on the AYN Thor:
+    name -> (kind, x, y, size, label)."""
+    side, h1 = g["side"], g["h1"]
+    y0 = g["bottom_y"] + g["pad"]
+    upper, lower = y0 + g["h2"] * 0.27, y0 + g["h2"] * 0.72
+    left_x, right_x = side / 2, g["W"] - side / 2
+    r = min(side * 0.30, 0.13 * h1)              # size of a stick / cluster
+    face = r * 0.34                               # one face button's radius
+    spread = r * 0.64
+    controls = {
+        # left: stick above the D-pad; right: A/B/X/Y above the stick
+        "lstick": ("stick", left_x, upper, r, "L3"),
+        "dpad": ("dpad", left_x, lower, r * 0.95, ""),
+        "rstick": ("stick", right_x, lower, r, "R3"),
+        "north": ("face", right_x, upper - spread, face, "north"),
+        "south": ("face", right_x, upper + spread, face, "south"),
+        "west": ("face", right_x - spread, upper, face, "west"),
+        "east": ("face", right_x + spread, upper, face, "east"),
+    }
+    # Shoulders: L1/R1 on the front edge, L2/R2 behind them
+    tab_w, tab_h = side * 0.62, g["pad"] * 0.95
+    edge = g["bottom_y"]
+    controls["l2"] = ("trigger", g["pad"] * 0.7 + tab_w * 0.55, edge - tab_h * 0.15, (tab_w * 0.9, tab_h * 1.1), "L2")
+    controls["r2"] = ("trigger", g["W"] - g["pad"] * 0.7 - tab_w * 0.55, edge - tab_h * 0.15, (tab_w * 0.9, tab_h * 1.1), "R2")
+    controls["l1"] = ("shoulder", g["pad"] * 0.7 + tab_w / 2, edge + tab_h * 0.55, (tab_w, tab_h), "L1")
+    controls["r1"] = ("shoulder", g["W"] - g["pad"] * 0.7 - tab_w / 2, edge + tab_h * 0.55, (tab_w, tab_h), "R1")
+    # Two small buttons at the bottom corners of the bottom screen
+    small = 0.026 * h1
+    screen_l, screen_r = side, side + g["w2"]
+    bottom_of_screen = y0 + g["h2"]
+    controls["select"] = ("small", screen_l - small * 2.2, bottom_of_screen - small * 1.2, small, "")
+    controls["start"] = ("small", screen_r + small * 2.2, bottom_of_screen - small * 1.2, small, "")
+    # The main button, at the bottom in the middle (opens the console's menu)
+    controls["menu"] = ("menu", g["W"] / 2, bottom_of_screen + g["row_h"] * 0.55,
+                        (0.13 * g["W"], g["row_h"] * 0.46), "MENU")
+    return controls
+
+
+def thor_frame(sizes, win_w, win_h):
+    """Geometry, scale and offset of the Thor view in the window."""
+    g = thor_geometry(sizes)
+    cw, ch, cx, cy = fit(g["W"], g["H"], win_w, win_h)
+    return g, cw / g["W"], cx, cy
+
+
+# ------------------------------------------------------- PC clipboard ---
+
+def _win_clipboard():
+    import ctypes
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    return ctypes, user32, kernel32
+
+
+def _open_clipboard(user32):
+    for _ in range(10):              # another program may be using it
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def get_pc_clipboard():
+    """Text in the PC's clipboard, or None."""
+    if os.name != "nt":
+        return None
+    try:
+        ctypes, user32, kernel32 = _win_clipboard()
+        if not _open_clipboard(user32):
+            return None
+        try:
+            handle = user32.GetClipboardData(13)          # CF_UNICODETEXT
+            if not handle:
+                return None
+            pointer = kernel32.GlobalLock(handle)
+            try:
+                return ctypes.wstring_at(pointer)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+    except Exception as exc:
+        log(f"PC clipboard not read: {exc}")
+        return None
+
+
+def set_pc_clipboard(text):
+    """Puts text in the PC's clipboard. Returns False when it failed."""
+    if os.name != "nt":
+        return False
+    try:
+        ctypes, user32, kernel32 = _win_clipboard()
+        data = text.encode("utf-16-le") + b"\0\0"
+        if not _open_clipboard(user32):
+            return False
+        try:
+            user32.EmptyClipboard()
+            handle = kernel32.GlobalAlloc(0x0002, len(data))   # GMEM_MOVEABLE
+            pointer = kernel32.GlobalLock(handle)
+            ctypes.memmove(pointer, data, len(data))
+            kernel32.GlobalUnlock(handle)
+            return bool(user32.SetClipboardData(13, handle))
+        finally:
+            user32.CloseClipboard()
+    except Exception as exc:
+        log(f"PC clipboard not set: {exc}")
+        return False
 
 
 # ---------------------------------------------------- device companion ---
@@ -650,6 +1005,7 @@ class Companion:
         self.screens = 1
         self.alive = True
         self.notes = []                 # messages for the user
+        self.copied_at = 0.0            # when the console's copy reached the PC
         self.lock = threading.Lock()
 
     def start(self):
@@ -769,6 +1125,33 @@ class Companion:
         self.screens = int(parts[1]) if len(parts) > 1 else 1
         self.control_socket = sock
         log("Control from the PC is on.")
+        threading.Thread(target=self._read_from_console, args=(sock,), daemon=True).start()
+
+    def _read_from_console(self, sock):
+        """Messages from the console: what was copied there goes to the PC."""
+        def exactly(count):
+            data = b""
+            while len(data) < count:
+                chunk = sock.recv(count - len(data))
+                if not chunk:
+                    raise OSError("closed")
+                data += chunk
+            return data
+        try:
+            while self.alive:
+                kind = exactly(1)[0]
+                if kind != 1:
+                    log(f"Control: unknown message {kind} from the console")
+                    return
+                length = int.from_bytes(exactly(4), "big")
+                if length > (1 << 20):
+                    return
+                text = exactly(length).decode("utf-8", "replace")
+                if set_pc_clipboard(text):
+                    self.copied_at = time.monotonic()
+                    log(f"Copied from the console to the PC ({len(text)} characters)")
+        except OSError:
+            pass
 
     # -- events (main thread) ------------------------------------------------
 
@@ -790,6 +1173,11 @@ class Companion:
     def key(self, action, screen, keycode, meta=0):
         self._send(bytes([2, action, screen]) + keycode.to_bytes(4, "big", signed=True)
                    + meta.to_bytes(4, "big", signed=True))
+
+    def paste(self, screen, text):
+        """Puts text in the console's clipboard and pastes it there."""
+        data = text.encode("utf-8")[:1 << 20]
+        self._send(bytes([3, screen]) + len(data).to_bytes(4, "big") + data)
 
     def has_control(self):
         return self.control_socket is not None
@@ -883,6 +1271,13 @@ class Mirror:
         self.settings = load_settings()
         self.screen_choice = args.screen or self.settings.get("screen", "main")
         self.layout = args.layout or self.settings.get("layout", "stacked")
+        if self.layout not in LAYOUTS:
+            self.layout = "stacked"
+        self.pad = None                 # console buttons, for the Thor view
+        self.pad_retry = 0.0
+        self.pad_seen = 0.0
+        self.pad_fonts = {}
+        self.last_anim = 0.0
         self.quality = args.quality or self.settings.get("quality", "balanced")
         if self.quality not in QUALITIES:
             self.quality = "balanced"
@@ -894,6 +1289,7 @@ class Mirror:
             else args.control == "on"
         self.companion = None
         self.pressed = None             # (screen index, box) while the mouse is held
+        self.copy_seen = 0.0
         # Start on the home screen, unless the screen was given on the
         # command line (shortcuts such as "ThorMirror - bottom screen.bat").
         self.state = "mirror" if (args.screen or args.start) else "home"
@@ -935,7 +1331,11 @@ class Mirror:
                 pass
         ratio = 16 / 9
         if self.state == "mirror" and self.screen_choice == "both":
-            ratio = 1920 / 2075 if self.layout == "stacked" else 3118 / 1080
+            if self.layout == "thor":
+                g = thor_geometry([(1920, 1080), (1240, 1080)])
+                ratio = g["W"] / g["H"]
+            else:
+                ratio = 1920 / 2075 if self.layout == "stacked" else 3118 / 1080
         self.window_size = initial_window_size(self.settings.get("window"), ratio)
         self.window = pygame.display.set_mode(self.window_size, pygame.RESIZABLE)
         self.title_font = pygame.font.SysFont("segoeui,arial", 34, bold=True)
@@ -1138,6 +1538,7 @@ class Mirror:
     def go_home(self):
         self.close_streams()
         self.stop_companion()
+        self.stop_pad()
         self.views = []
         self.mode = None
         self.state = "home"
@@ -1328,9 +1729,9 @@ class Mirror:
         y += 58
         if both:
             buttons += row_of_buttons(x, y, width, 40, [
-                ("Stacked, like on the device", lambda: self.set_layout("stacked"),
-                 self.layout == "stacked"),
+                ("Stacked", lambda: self.set_layout("stacked"), self.layout == "stacked"),
                 ("Side by side", lambda: self.set_layout("side"), self.layout == "side"),
+                ("Thor view + buttons", lambda: self.set_layout("thor"), self.layout == "thor"),
             ])
             y += 60
 
@@ -1477,8 +1878,8 @@ class Mirror:
                   self.next_screen, False),
                  (f"Quality: {QUALITIES[self.quality][0]}", self.next_quality, False)]
         if self.screen_choice == "both":
-            items.append(("Side by side" if self.layout == "stacked" else "Stacked",
-                          self.toggle_layout, False))
+            items.append((f"Layout: {LAYOUT_NAMES[self.layout]}", self.toggle_layout,
+                          self.layout == "thor"))
         items += [(f"Sound: {SOUND_NAMES[self.sound]}", self.next_sound, False),
                   ("Control: on" if self.control else "Control: off",
                    lambda: self.set_control(not self.control), self.control),
@@ -1492,8 +1893,11 @@ class Mirror:
         win_w, win_h = self.window.get_size()
         self.window.fill((0, 0, 0))
         boxes = self.boxes()
+        thor = self.layout == "thor" and len(self.views) == 2
         if boxes and all(v.has_picture() for v in self.views):
-            if len(boxes) == 2:
+            if thor:
+                self.draw_thor_body()
+            elif len(boxes) == 2:
                 left = min(b[2] for b in boxes)
                 top = min(b[3] for b in boxes)
                 right = max(b[2] + b[0] for b in boxes)
@@ -1507,6 +1911,8 @@ class Mirror:
                 if surface.get_size() != (w, h):
                     surface = pygame.transform.scale(surface, (w, h))
                 self.window.blit(surface, (x, y))
+            if thor:
+                self.draw_thor_controls()
         else:
             self.text_center(self.status, win_h // 2, self.font, (230, 230, 230))
             self.text_center("Esc: back to the menu", win_h // 2 + 40, self.small, MUTED)
@@ -1540,9 +1946,13 @@ class Mirror:
             self.toolbar_shown = toolbar
             pygame.mouse.set_visible(toolbar or self.state == "home" or not self.fullscreen)
             self.dirty = True
+        if self.state == "mirror" and self.pad and now - self.last_anim >= 1 / 60 \
+                and self.pad_animating():
+            self.dirty = True
         if not self.dirty:
             return
         self.dirty = False
+        self.last_anim = now
 
         mouse = pygame.mouse.get_pos()
         win_w, win_h = self.window.get_size()
@@ -1589,10 +1999,12 @@ class Mirror:
             "",
             "With control on: mouse = touch, right click = Back,",
             "middle click = Home, keyboard = keys of the console.",
+            "Ctrl+V pastes the PC's text on the console; what you copy",
+            "on the console comes to the PC's clipboard.",
             "",
             "Q  or  1 2 3 4     quality: Smooth / Balanced / Quality / Max  (control off)",
             "B                  main screen / bottom screen / both",
-            "L                  both screens: stacked / side by side",
+            "L                  both screens: stacked / side by side / Thor view",
             "F                  frame counter",
             "F11 or double click     full screen",
             "Esc                back to the menu",
@@ -1614,6 +2026,207 @@ class Mirror:
         for surf in rendered:
             self.window.blit(surf, (x + 20, yy))
             yy += surf.get_height() + 4
+
+    # -- the Thor view ------------------------------------------------------
+
+    def wants_pad(self):
+        return (self.state == "mirror" and self.screen_choice == "both"
+                and self.layout == "thor" and self.serial is not None)
+
+    def ensure_pad(self):
+        """Starts, restarts or stops the button reader as the view needs it."""
+        if not self.wants_pad():
+            if self.pad:
+                self.pad.stop()
+                self.pad = None
+            return
+        if self.pad and self.pad.serial == self.serial and self.pad.alive:
+            return
+        if time.monotonic() < self.pad_retry:
+            return
+        if self.pad:
+            self.pad.stop()
+        self.pad = PadWatcher(self.serial)
+        self.pad_retry = time.monotonic() + 5
+
+    def stop_pad(self):
+        if self.pad:
+            self.pad.stop()
+            self.pad = None
+
+    def pad_font(self, size):
+        size = max(9, int(size))
+        font = self.pad_fonts.get(size)
+        if font is None:
+            font = pygame.font.SysFont("segoeui,arial", size, bold=True)
+            self.pad_fonts[size] = font
+        return font
+
+    def thor_sizes(self):
+        sizes = []
+        for view in self.views:
+            src = view.stream.source_size if view.stream else None
+            if src is None and view.surface is not None:
+                src = view.surface.get_size()
+            sizes.append(src)
+        return sizes if len(sizes) == 2 and all(sizes) else None
+
+    def draw_thor_body(self):
+        """The console's shell: two halves and the hinge."""
+        sizes = self.thor_sizes()
+        if not sizes:
+            return
+        g, s, ox, oy = thor_frame(sizes, *self.window.get_size())
+
+        def rect(box):
+            x, y, w, h = box
+            return pygame.Rect(int(ox + x * s), int(oy + y * s), int(w * s), int(h * s))
+
+        radius = max(6, int(g["pad"] * s * 1.6))
+        hinge = pygame.Rect(int(ox + g["W"] * 0.06 * s), int(oy + (g["top"][3] - g["pad"]) * s),
+                            int(g["W"] * 0.88 * s), int((g["bottom_y"] - g["top"][3] + 2 * g["pad"]) * s))
+        pygame.draw.rect(self.window, (22, 22, 27), hinge, border_radius=max(3, radius // 3))
+        for box in (g["top"], g["bottom"]):
+            body = rect(box)
+            pygame.draw.rect(self.window, (34, 34, 41), body, border_radius=radius)
+            pygame.draw.rect(self.window, (52, 52, 62), body, width=max(1, int(2 * s)),
+                             border_radius=radius)
+
+    def draw_thor_controls(self):
+        """Buttons and sticks, lit by what is pressed on the console."""
+        sizes = self.thor_sizes()
+        if not sizes:
+            return
+        g, s, ox, oy = thor_frame(sizes, *self.window.get_size())
+        controls = thor_controls(g)
+        now = time.monotonic()
+        if self.pad:
+            pressed, changed, sticks, triggers, ripples, _ = self.pad.snapshot()
+        else:
+            pressed, changed, sticks, triggers, ripples = {}, {}, {}, {}, []
+
+        def glow(name):
+            if pressed.get(name):
+                return 1.0
+            since = now - changed.get(name, -10)
+            return max(0.0, 1.0 - since / 0.25)
+
+        def mix(base, level, top=ACCENT):
+            return tuple(int(b + (t - b) * level) for b, t in zip(base, top))
+
+        def pt(x, y):
+            return int(ox + x * s), int(oy + y * s)
+
+        def label(text, center, size, level):
+            color = mix((170, 170, 185), level, ACCENT_TEXT)
+            surf = self.pad_font(size).render(text, True, color)
+            self.window.blit(surf, surf.get_rect(center=center))
+
+        base = (56, 56, 68)
+        order = ["l2", "r2"] + [n for n in controls if n not in ("l2", "r2")]   # L2/R2 behind
+        for name in order:
+            kind, x, y, size, text = controls[name]
+            center = pt(x, y)
+            if kind == "face":
+                letter, colour = FACE_BUTTONS[name]
+                level = glow(name)
+                dim = tuple(int(c * 0.45) for c in colour)
+                bright = tuple(min(255, int(c * 1.15 + 30)) for c in colour)
+                r = max(4, int(size * s * (0.92 if pressed.get(name) else 1.0)))
+                pygame.draw.circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(3 * s))), r)
+                pygame.draw.circle(self.window, mix(dim, level, bright), center, r)
+                surf = self.pad_font(size * s * 1.05).render(
+                    letter, True, mix((235, 235, 240), level, (20, 20, 24)))
+                self.window.blit(surf, surf.get_rect(center=center))
+            elif kind == "stick":
+                stick = sticks.get("l" if name == "lstick" else "r", (0.0, 0.0))
+                r = max(6, int(size * s))
+                moved = min(1.0, (stick[0] ** 2 + stick[1] ** 2) ** 0.5)
+                click = glow("l3" if name == "lstick" else "r3")
+                # light ring around the stick, like the Thor's
+                ring = max(2, int(r * 0.10))
+                pygame.draw.circle(self.window, mix((70, 40, 30), max(moved, click, 0.25)),
+                                   center, r + ring, ring)
+                pygame.draw.circle(self.window, (26, 26, 32), center, r)
+                knob = (int(center[0] + stick[0] * r * 0.42), int(center[1] + stick[1] * r * 0.42))
+                level = max(click, moved * 0.5)
+                pygame.draw.circle(self.window, (18, 18, 22), (knob[0], knob[1] + max(1, int(3 * s))), int(r * 0.6))
+                pygame.draw.circle(self.window, mix((66, 66, 78), level), knob, int(r * 0.6))
+                pygame.draw.circle(self.window, mix((86, 86, 100), level), knob, int(r * 0.42), max(1, int(2 * s)))
+            elif kind == "dpad":
+                r = size * s
+                arm_w, arm_l = r * 0.6, r * 0.98
+                cx, cy = center
+                hub = pygame.Rect(0, 0, int(arm_w), int(arm_w))
+                hub.center = center
+                pygame.draw.rect(self.window, base, hub)
+                arms = {"up": (cx - arm_w / 2, cy - arm_l, arm_w, arm_l - arm_w / 2),
+                        "down": (cx - arm_w / 2, cy + arm_w / 2, arm_w, arm_l - arm_w / 2),
+                        "left": (cx - arm_l, cy - arm_w / 2, arm_l - arm_w / 2, arm_w),
+                        "right": (cx + arm_w / 2, cy - arm_w / 2, arm_l - arm_w / 2, arm_w)}
+                for arm, (ax, ay, aw, ah) in arms.items():
+                    box = pygame.Rect(int(ax), int(ay), int(aw) + 1, int(ah) + 1)
+                    pygame.draw.rect(self.window, mix(base, glow(arm)), box,
+                                     border_radius=max(2, int(r * 0.12)))
+            elif kind in ("shoulder", "trigger", "menu"):
+                w, h = size
+                box = pygame.Rect(0, 0, int(w * s), int(h * s))
+                box.center = center
+                level = glow(name)
+                rounded = max(3, box.height // 2)
+                shade = (40, 40, 49) if kind == "trigger" else base
+                pygame.draw.rect(self.window, mix(shade, level), box, border_radius=rounded)
+                amount = triggers.get(name, 0.0) if kind == "trigger" else 0.0
+                if amount > 0.02 and level < 1.0:
+                    fill = box.copy()
+                    fill.width = max(rounded * 2, int(box.width * amount))
+                    if name == "r2":
+                        fill.right = box.right
+                    pygame.draw.rect(self.window, mix(shade, 0.35 + amount * 0.65), fill,
+                                     border_radius=rounded)
+                if kind == "trigger":       # the label sits on the part above L1/R1
+                    label_at = (center[0], box.y + int(box.height * 0.3))
+                else:
+                    label_at = center
+                label(text, label_at, h * s * 0.5, max(level, amount))
+            elif kind == "small":
+                r = max(3, int(size * s))
+                level = glow(name)
+                pygame.draw.circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(2 * s))), r)
+                pygame.draw.circle(self.window, mix(base, level), center, r)
+
+        # Ripples: a gold ring that grows and fades from each press
+        for name, start in ripples:
+            control = controls.get(name) or controls.get(
+                {"up": "dpad", "down": "dpad", "left": "dpad", "right": "dpad",
+                 "l3": "lstick", "r3": "rstick"}.get(name, ""), None)
+            if not control:
+                continue
+            kind, x, y, size, _ = control
+            progress = (now - start) / 0.6
+            if not 0 <= progress < 1:
+                continue
+            base_r = (size if isinstance(size, (int, float)) else max(size) / 2) * s
+            radius = int(base_r * (1.0 + 1.1 * progress))
+            alpha = int(200 * (1 - progress))
+            if radius < 2:
+                continue
+            colour = FACE_BUTTONS[name][1] if name in FACE_BUTTONS else ACCENT
+            ring = pygame.Surface((radius * 2 + 4, radius * 2 + 4), pygame.SRCALPHA)
+            pygame.draw.circle(ring, (*colour, alpha), (radius + 2, radius + 2), radius,
+                               max(2, int(4 * s * (1 - progress) + 1)))
+            self.window.blit(ring, ring.get_rect(center=pt(x, y)))
+
+    def pad_animating(self):
+        """True while something in the Thor view moves (redraw needed)."""
+        if not self.pad:
+            return False
+        last = self.pad.last_event
+        now = time.monotonic()
+        if last != self.pad_seen:
+            self.pad_seen = last
+            return True
+        return now - last < 0.65      # glows fading out and ripples growing
 
     # -- actions ---------------------------------------------------------
 
@@ -1660,9 +2273,13 @@ class Mirror:
         self.update_caption()
 
     def toggle_layout(self):
-        """Both screens: stacked <-> side by side."""
-        self.layout = "side" if self.layout == "stacked" else "stacked"
-        self.toast("Side by side" if self.layout == "side" else "Stacked, like on the device")
+        """Both screens: stacked -> side by side -> Thor view."""
+        self.layout = LAYOUTS[(LAYOUTS.index(self.layout) + 1) % len(LAYOUTS)]
+        self.toast({"stacked": "Stacked, like on the device",
+                    "side": "Side by side",
+                    "thor": "Thor view: the console's buttons light up when you press them"}
+                   [self.layout], 3)
+        self.dirty = True
         self.save()
 
     def controlling(self):
@@ -1764,11 +2381,17 @@ class Mirror:
                     return False
             elif event.type == pygame.KEYUP:
                 self.forward_key(event, 1)
+
         return True
 
     def forward_key(self, event, action):
         """With control on, keys go to the console (except F11 and Esc).
+        Ctrl+V pastes the PC's clipboard on the console.
         Returns True when the key was sent."""
+        if event.key == pygame.K_v and event.mod & pygame.KMOD_CTRL and self.state == "mirror":
+            if action == 0:
+                self.paste_from_pc()
+            return True
         if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE):
             return False
         code = ANDROID_KEYS.get(event.key)
@@ -1776,6 +2399,24 @@ class Mirror:
             return action == 0 and event.key not in (pygame.K_h, pygame.K_F1)
         self.companion.key(action, self.key_screen(), code, android_meta(event.mod))
         return True
+
+    def paste_from_pc(self):
+        if not self.controlling():
+            self.toast("Turn on 'Control' to paste on the console")
+            return
+        text = get_pc_clipboard()
+        if not text:
+            self.toast("The PC's clipboard has no text")
+            return
+        self.companion.paste(self.key_screen(), text)
+        self.toast(f"Pasted on the console ({len(text)} characters)")
+
+    def check_copies(self):
+        """A toast when something copied on the console reached the PC."""
+        companion = self.companion
+        if companion and companion.copied_at and companion.copied_at != self.copy_seen:
+            self.copy_seen = companion.copied_at
+            self.toast("Copied from the console: paste it on the PC with Ctrl+V")
 
     def handle_key(self, key):
         """Keyboard shortcuts. Returns False to quit."""
@@ -1821,11 +2462,13 @@ class Mirror:
             while True:
                 if not self.handle_events():
                     break
+                self.check_copies()
                 if self.state == "mirror":
                     self.watch_connection()
                     self.keep_streaming()
                     self.open_pending()
                     self.update_pictures()
+                self.ensure_pad()
                 self.draw()
                 # About 250 turns a second while mirroring: new pictures are
                 # shown within 4 ms, without keeping a CPU core busy.
@@ -1834,6 +2477,7 @@ class Mirror:
             self.save()
             self.close_streams()
             self.stop_companion()
+            self.stop_pad()
             pygame.quit()
 
 
@@ -1846,8 +2490,9 @@ def main():
     parser.add_argument("--screen", default=None,
                         help="main, bottom (second screen, AYN Thor), both, "
                              "or a screen id from --list-screens (default: last used)")
-    parser.add_argument("--layout", default=None, choices=("stacked", "side"),
-                        help="with --screen both: stacked like on the device, or side by side")
+    parser.add_argument("--layout", default=None, choices=LAYOUTS,
+                        help="with --screen both: stacked like on the device, side by side, "
+                             "or thor (the whole console, its buttons lighting up)")
     parser.add_argument("--quality", default=None, choices=QUALITY_ORDER,
                         help="smooth, balanced, quality or max (default: last used, "
                              "else balanced)")

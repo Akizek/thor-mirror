@@ -2,6 +2,20 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-01
+
+### Added
+- **Shared clipboard** (with control on): `Ctrl+V` in the window pastes the PC's text on the console; text copied on the console arrives in the PC's clipboard. Accents and emoji included.
+
+### Fixed
+- Thor view: pressing Y (left) lit X (top) and the other way round. The AYN Thor reports these two buttons crossed; they now light up in the right place.
+
+## [0.7.0] - 2026-12-01
+
+### Added
+- **Thor view**: a third layout for both screens that draws the whole console, laid out like the AYN Thor — left stick above the D-pad, X/Y/A/B above the right stick, L1/R1 on the front edge with L2/R2 behind, the two small buttons at the bottom corners of the bottom screen and the main menu button at the bottom in the middle. Each button you press lights up with a ripple in its own colour, the sticks move inside their light rings, and the analog triggers fill up. Choose it in the menu, with the *Layout* button, or with `L`.
+- The console's buttons are read with Android's built-in `getevent` through adb (USB or Wi-Fi): nothing more is installed on the console. Buttons the view does not know are written to `thor_mirror.log`.
+
 ## [0.6.2] - 2026-11-30
 
 ### Changed
