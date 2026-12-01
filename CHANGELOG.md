@@ -2,14 +2,16 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.2] - 2026-12-01
+
+### Fixed
+- Thor view: the small buttons were wrong. On the AYN Thor the bottom-left button is **Home** and the bottom-right one is **Back**, Select / Start sit at the top corners of the bottom screen, and the AYN button in the middle sends `F24`. Home lit the AYN button, Back lit the wrong corner and the AYN button lit nothing; each one now lights up in its own place.
+
 ## [0.8.1] - 2026-12-01
 
 ### Added
-- **Set up buttons** (Thor view): a button at the top of the window (or `T`) asks you to press, one by one, the small bottom-left button, the small bottom-right button and the main button in the middle, and remembers what each one sends. The codes of these three buttons differ from one firmware to another, so the view now learns them from your own console. Saved in `settings.json`; `Space` skips a button, `Esc` cancels.
+- **Set up buttons** (Thor view): a button at the top of the window (or `T`) asks you to press Home, Back, the AYN button, Select and Start one by one, and remembers what each one sends — for a firmware that sends other codes. Saved in `settings.json`; `Space` skips a button, `Esc` cancels.
 - Every console button the view does not know is now written to `thor_mirror.log` (not only gamepad buttons).
-
-### Fixed
-- Thor view: the two small bottom buttons both lit the main menu button, and the main menu button lit nothing. Use *Set up buttons* once to put them in the right place.
 
 ## [0.8.0] - 2026-12-01
 

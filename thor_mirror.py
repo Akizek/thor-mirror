@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -569,8 +569,10 @@ PAD_KEYS = {
     "BTN_DPAD_UP": "up", "BTN_DPAD_DOWN": "down",
     "BTN_DPAD_LEFT": "left", "BTN_DPAD_RIGHT": "right",
     "KEY_UP": "up", "KEY_DOWN": "down", "KEY_LEFT": "left", "KEY_RIGHT": "right",
-    "KEY_BACK": "select", "KEY_HOMEPAGE": "menu", "KEY_HOME": "menu",
-    "KEY_MENU": "start",
+    # the Android buttons at the bottom corners of the bottom screen, and the
+    # AYN button in the middle (it sends F24)
+    "KEY_BACK": "back", "KEY_HOMEPAGE": "home", "KEY_HOME": "home",
+    "KEY_F24": "menu",
 }
 # The same buttons by number, for when getevent prints no names.
 PAD_CODES = {
@@ -579,7 +581,7 @@ PAD_CODES = {
     0x13a: "select", 0x13b: "start", 0x13c: "menu",
     0x13d: "l3", 0x13e: "r3",
     0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right",
-    0x9e: "select", 0xac: "menu", 0x8b: "start",
+    0x9e: "back", 0xac: "home", 0x66: "home", 0xc2: "menu",
 }
 PAD_EVENT = re.compile(r"(/dev/input/event\d+):\s+(\w+)\s+(\w+)\s+(\w+)")
 PAD_RANGE = re.compile(r"(ABS_\w+|00[0-9a-f]{2})\s*:\s*value (-?\d+), min (-?\d+), max (-?\d+)")
@@ -786,9 +788,11 @@ FACE_BUTTONS = {
 
 # "Set up buttons": the buttons whose codes differ from one console to another.
 TEACH_STEPS = [
-    ("select", "the small button at the BOTTOM LEFT of the lower screen"),
-    ("start", "the small button at the BOTTOM RIGHT of the lower screen"),
-    ("menu", "the MAIN button in the middle, at the very bottom"),
+    ("home", "HOME (small button, bottom left)"),
+    ("back", "BACK (small button, bottom right)"),
+    ("menu", "the AYN button (bottom middle)"),
+    ("select", "SELECT (small button, top left)"),
+    ("start", "START (small button, top right)"),
 ]
 
 
@@ -819,13 +823,16 @@ def thor_controls(g):
     controls["r2"] = ("trigger", g["W"] - g["pad"] * 0.7 - tab_w * 0.55, edge - tab_h * 0.15, (tab_w * 0.9, tab_h * 1.1), "R2")
     controls["l1"] = ("shoulder", g["pad"] * 0.7 + tab_w / 2, edge + tab_h * 0.55, (tab_w, tab_h), "L1")
     controls["r1"] = ("shoulder", g["W"] - g["pad"] * 0.7 - tab_w / 2, edge + tab_h * 0.55, (tab_w, tab_h), "R1")
-    # Two small buttons at the bottom corners of the bottom screen
+    # Small buttons beside the bottom screen: Select / Start at its top
+    # corners, Home (left) / Back (right) at its bottom corners
     small = 0.026 * h1
     screen_l, screen_r = side, side + g["w2"]
     bottom_of_screen = y0 + g["h2"]
-    controls["select"] = ("small", screen_l - small * 2.2, bottom_of_screen - small * 1.2, small, "")
-    controls["start"] = ("small", screen_r + small * 2.2, bottom_of_screen - small * 1.2, small, "")
-    # The main button, at the bottom in the middle (opens the console's menu)
+    controls["select"] = ("small", screen_l - small * 2.2, y0 + small * 1.2, small, "")
+    controls["start"] = ("small", screen_r + small * 2.2, y0 + small * 1.2, small, "")
+    controls["home"] = ("small", screen_l - small * 2.2, bottom_of_screen - small * 1.2, small, "")
+    controls["back"] = ("small", screen_r + small * 2.2, bottom_of_screen - small * 1.2, small, "")
+    # The AYN button, at the bottom in the middle (opens the console's menu)
     controls["menu"] = ("menu", g["W"] / 2, bottom_of_screen + g["row_h"] * 0.55,
                         (0.13 * g["W"], g["row_h"] * 0.46), "MENU")
     return controls
@@ -2031,7 +2038,7 @@ class Mirror:
             "B                  main screen / bottom screen / both",
             "L                  both screens: stacked / side by side / Thor view",
             "F                  frame counter",
-            "T                  Thor view: set up the bottom buttons  (control off)",
+            "T                  Thor view: set up the small buttons  (control off)",
             "F11 or double click     full screen",
             "Esc                back to the menu",
             "",
@@ -2073,9 +2080,6 @@ class Mirror:
             return
         if self.pad:
             self.pad.stop()
-        if self.pad is None and not self.settings.get("pad_keys"):
-            self.toast("Bottom buttons light the wrong place? Click 'Set up buttons' "
-                       "at the top (or press T)", 6)
         self.pad = PadWatcher(self.serial, self.settings.get("pad_keys"))
         if self.teach:
             self.pad.learner = self.on_learn
@@ -2200,7 +2204,7 @@ class Mirror:
             pygame.draw.circle(self.window, ACCENT, at, int(base_r * 1.3), max(2, int(2 * s + 1)))
         step = teach["step"] + 1
         win_w, win_h = self.window.get_size()
-        self.text_box(f"Set up buttons ({step}/{len(TEACH_STEPS)}) - on the console, press {where}",
+        self.text_box(f"Set up buttons {step}/{len(TEACH_STEPS)}: press {where} on the console",
                       win_w // 2, 90)
         self.text_center("Space: skip this one     Esc: cancel", 130, self.small, TEXT)
 
