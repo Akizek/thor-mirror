@@ -17,7 +17,6 @@ All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https:
 - **Loading bar** at start with its steps: connecting, preparing the console, first picture.
 - **Corner indicator**: USB / Wi-Fi, quality and pictures per second in a small pill, faint until the mouse moves (`F` or *Info* hides it). Short messages appear there instead of over the picture.
 - **A simpler, livelier interface**: bigger text, shorter hints, the toolbar has short labels with colour dots and goes on two rows in a narrow window. In the menu, the choices are segmented rows with a gold pill that slides to your choice, the layout row opens and closes smoothly, the page slides in, fits small windows by scaling down, and pages fade from one to the other. Buttons glow on hover, press in, and ripple where you click; the toolbar slides in and out.
-
 - **Screenshots** in README.md and README.fr.md (`docs/screenshots/`), with a made-up demo picture on the console.
 
 ### Changed
