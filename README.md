@@ -61,6 +61,8 @@ not copyrighted art), then remove this comment block:
 1. Go to [**Releases**](../../releases) and download **`ThorMirror-Setup-v….exe`**.
 2. Run it: Thor Mirror is installed for your user (no administrator rights), with a **desktop shortcut** and a Start menu entry. Everything needed is inside: no Python, no adb to install. To update, run the new installer; your settings are kept.
 
+**No cable?** On Android 11+, click **No cable? Pair** in the menu, turn on *Wireless debugging* on the console (same Wi-Fi as the PC), then scan the QR code or type the 6-digit code. Done once; Thor Mirror finds the console by itself afterwards.
+
 Prefer no installation? Take **`ThorMirror-…-windows.zip`** instead and unzip it anywhere.
 
 Thor Mirror tells you in its menu when a new version is out on GitHub.

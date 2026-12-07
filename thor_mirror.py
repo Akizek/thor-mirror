@@ -246,6 +246,10 @@ def prepare_usb(serial, fixed_ip=None):
 
 def connect_wifi(fixed_ip=None):
     """Connects over Wi-Fi. Returns the adb serial (ip:port), or None."""
+    # Already connected over Wi-Fi (wireless debugging connects by itself)
+    for serial, state in list_devices():
+        if state == "device" and is_network_serial(serial):
+            return serial
     ip = fixed_ip or load_ip()
     if ip:
         target = f"{ip}:{WIFI_PORT}"
@@ -339,6 +343,102 @@ def encode_size(native, scale):
     w = max(160, round(native[0] * scale / 8) * 8)
     h = max(160, round(native[1] * scale / 8) * 8)
     return f"{w}x{h}"
+
+
+# ------------------------------------------------------ pairing over Wi-Fi ---
+#
+# Android 11+ "Wireless debugging": no cable needed, even the first time.
+# The console is paired once (QR code or 6-digit code), then found on the
+# network by itself (mDNS) each time.
+
+def mdns_services():
+    """[(name, kind, address)] seen by adb on the network, kind being
+    "pairing" or "connect"."""
+    found = []
+    for line in adb("mdns", "services", timeout=8).splitlines():
+        parts = line.split()
+        if len(parts) < 3 or "_adb-tls-" not in parts[1]:
+            continue
+        kind = "pairing" if "pairing" in parts[1] else "connect"
+        found.append((parts[0], kind, parts[-1]))
+    return found
+
+
+class Pairer:
+    """Background thread: waits for the console on the network, pairs with
+    it (adb pair), then connects (adb connect). .status and .state for the
+    window: "waiting", "pairing", "connecting", "done" or "failed"."""
+
+    def __init__(self, mode, password, name=None, address=None, minutes=3):
+        self.mode = mode                # "qr" or "code"
+        self.password = password
+        self.name = name                # QR: the name in the code
+        self.address = address          # code: IP:port typed by the user, or None
+        self.state = "waiting"
+        self.status = "Waiting for the console..."
+        self.serial = None
+        self.ip = None
+        self.alive = True
+        self.until = time.monotonic() + minutes * 60
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.alive = False
+
+    def _run(self):
+        try:
+            target = self.address
+            while self.alive and target is None:
+                if time.monotonic() > self.until:
+                    self.state, self.status = "failed", "Nothing found on the network in time."
+                    return
+                for name, kind, address in mdns_services():
+                    if kind == "pairing" and (self.mode == "code" or name == self.name):
+                        target = address
+                        break
+                else:
+                    time.sleep(1.0)
+            if not self.alive:
+                return
+            self.state, self.status = "pairing", "Pairing..."
+            out = adb("pair", target, self.password, timeout=20)
+            log(f"Pairing with {target}: {out.strip()}")
+            if "Successfully paired" not in out:
+                self.state = "failed"
+                self.status = ("Wrong code, or the pairing window closed on the console. "
+                               "Try again." if self.mode == "code" else
+                               "Pairing failed. Scan the code again.")
+                return
+            self.ip = target.split(":")[0]
+            self.state, self.status = "connecting", "Paired! Connecting..."
+            end = time.monotonic() + 20
+            while self.alive and time.monotonic() < end:
+                # adb often connects by itself right after pairing
+                for serial, state in list_devices():
+                    if state == "device" and is_network_serial(serial) \
+                            and (self.ip in serial or "_adb-tls" in serial):
+                        self.serial = serial
+                        break
+                if self.serial:
+                    break
+                for name, kind, address in mdns_services():
+                    if kind == "connect" and address.startswith(self.ip + ":"):
+                        if "connected to" in adb("connect", address, timeout=8):
+                            self.serial = address
+                            break
+                if self.serial:
+                    break
+                time.sleep(1.0)
+            if self.serial:
+                self.state, self.status = "done", "Connected without a cable! You can start."
+                log(f"Wireless debugging: connected to {self.serial}")
+            else:
+                self.state = "failed"
+                self.status = ("Paired, but not connected yet. Keep Wireless debugging on "
+                               "and click Start: Thor Mirror will find the console.")
+        except Exception as exc:
+            log(f"Pairing: {exc}")
+            self.state, self.status = "failed", "Pairing failed. Details in thor_mirror.log"
 
 
 # ------------------------------------------------------------- stream ---
@@ -1420,8 +1520,8 @@ FR = {
     "Looking for the console...": "Recherche de la console...",
     "Plugged in by USB: ready, best picture.": "Branchée en USB : prête, meilleure image.",
     "Not on USB: Wi-Fi will be used ({ip}).": "Pas en USB : le Wi-Fi sera utilisé ({ip}).",
-    "No console found. Plug it in by USB the first time.":
-        "Aucune console trouvée. Branche-la en USB la première fois.",
+    "No console found. Plug it in by USB, or pair it without a cable.":
+        "Aucune console trouvée. Branche-la en USB, ou associe-la sans câble.",
     "Screen": "Écran",
     "Main screen": "Écran du haut",
     "Bottom screen": "Écran du bas",
@@ -1534,6 +1634,39 @@ FR = {
     "Something went wrong. Report it on GitHub (menu > Report a bug).":
         "Un problème est survenu. Signale-le sur GitHub (menu > Signaler un bug).",
     "Click anywhere to close this help.": "Clique n'importe où pour fermer l'aide.",
+    "No cable? Pair": "Sans câble ? Associer",
+    "Back": "Retour",
+    "Connect without a cable": "Se connecter sans câble",
+    "On the console: Settings > About > tap Build number 7 times (only once).":
+        "Sur la console : Paramètres > À propos > touche 7 fois Numéro de build (une seule fois).",
+    "Settings > System > Developer options > Wireless debugging: turn it on. "
+    "The console and this PC must be on the same Wi-Fi.":
+        "Paramètres > Système > Options pour les développeurs > Débogage sans fil : active-le. "
+        "La console et ce PC doivent être sur le même Wi-Fi.",
+    "Tap Pair device with QR code and scan this code, or tap Pair device "
+    "with pairing code and type the 6 digits here.":
+        "Touche Associer l'appareil avec un code QR et scanne ce code, ou touche Associer "
+        "l'appareil avec un code d'association et tape les 6 chiffres ici.",
+    "Scan with the console": "À scanner avec la console",
+    "6-digit code": "Code à 6 chiffres",
+    "Address (only if not found by itself)": "Adresse (seulement si elle n'est pas trouvée)",
+    "Pair": "Associer",
+    "New QR code": "Nouveau code QR",
+    "Waiting for the console...": "En attente de la console...",
+    "Nothing found on the network in time.": "Rien trouvé sur le réseau à temps.",
+    "Pairing...": "Association...",
+    "Wrong code, or the pairing window closed on the console. Try again.":
+        "Mauvais code, ou la fenêtre d'association s'est fermée sur la console. Réessaie.",
+    "Pairing failed. Scan the code again.": "L'association a échoué. Scanne le code à nouveau.",
+    "Paired! Connecting...": "Associée ! Connexion...",
+    "Connected without a cable! You can start.": "Connectée sans câble ! Tu peux démarrer.",
+    "Paired, but not connected yet. Keep Wireless debugging on and click Start: "
+    "Thor Mirror will find the console.":
+        "Associée, mais pas encore connectée. Laisse le débogage sans fil activé et clique "
+        "sur Démarrer : Thor Mirror trouvera la console.",
+    "Pairing failed. Details in thor_mirror.log": "L'association a échoué. Détails dans thor_mirror.log",
+    "Type the 6 digits shown on the console": "Tape les 6 chiffres affichés sur la console",
+    "The address looks like 192.168.1.20:37123": "L'adresse ressemble à 192.168.1.20:37123",
     "HOME (small button, bottom left)": "HOME (petit bouton, en bas à gauche)",
     "BACK (small button, bottom right)": "RETOUR (petit bouton, en bas à droite)",
     "the AYN button (bottom middle)": "le bouton AYN (en bas au milieu)",
@@ -1738,6 +1871,7 @@ class Button:
     def __init__(self, rect, text, action, selected=False, kind="normal", enabled=True,
                  dot=None, key=None):
         self.dot = dot              # a small colour-code dot before the text
+        self.menu = None            # opens this list (toolbar): drawn with an arrow
         self.rect = pygame.Rect(rect)
         self.text = text
         self.action = action
@@ -1794,19 +1928,28 @@ class Button:
             surface.blit(layer, rect.topleft)
             anim.moving = True
         text = self.text
-        room = rect.w - 12 - (16 if self.dot else 0)
+        room = rect.w - 12 - (16 if self.dot else 0) - (14 if self.menu else 0)
         if font.size(text)[0] > room:
             while len(text) > 1 and font.size(text + "...")[0] > room:
                 text = text[:-1]
             text = text.rstrip() + "..."
         label = font.render(text, True, text_color)
+        center_x = rect.centerx
+        if self.menu:
+            center_x -= 7
+            ax, ay = rect.right - 15, rect.centery
+            if self.selected:                       # open: arrow up
+                points = [(ax - 4, ay + 2), (ax + 4, ay + 2), (ax, ay - 3)]
+            else:
+                points = [(ax - 4, ay - 2), (ax + 4, ay - 2), (ax, ay + 3)]
+            pygame.draw.polygon(surface, text_color, points)
         if self.dot and self.enabled:
             total = label.get_width() + 16
-            left = rect.centerx - total // 2
+            left = center_x - total // 2
             pygame.draw.circle(surface, self.dot, (left + 5, rect.centery), 5)
             surface.blit(label, label.get_rect(midleft=(left + 16, rect.centery)))
         else:
-            surface.blit(label, label.get_rect(center=rect.center))
+            surface.blit(label, label.get_rect(center=(center_x, rect.centery)))
 
 
 def row_of_buttons(x, y, width, height, items, gap=10):
@@ -1899,6 +2042,11 @@ class Mirror:
         self.snap_until = 0.0           # window resized by hand: no glide
         self.ignore_resize_until = 0.0
         self.animating = False
+        self.dropdown = None            # (toolbar list open, since when)
+        self.pair_qr = self.pair_code = None
+        self.pair_qr_image = None
+        self.pair_fields = {"code": "", "addr": ""}
+        self.pair_focus = "code"
         self.home_since = time.monotonic()  # the menu slides in
         self.home_map = (1.0, 0, 0)     # menu page: scale and position
         self.home_height = 900
@@ -2360,7 +2508,7 @@ class Mirror:
         ip = self.args.ip or load_ip()
         if ip:
             return (tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip), WIFI)
-        return (tr("No console found. Plug it in by USB the first time."), BAD)
+        return (tr("No console found. Plug it in by USB, or pair it without a cable."), BAD)
 
     def list_screens_task(self):
         def work():
@@ -2739,7 +2887,8 @@ class Mirror:
         start.draw(page, self.title_font, mouse, self.anim, self.ripples, held)
         y += 80
 
-        small_items = [(tr("Show the screens"), self.list_screens_task, False),
+        small_items = [(tr("No cable? Pair"), self.open_pair, False),
+                       (tr("Show the screens"), self.list_screens_task, False),
                        (tr("Open the folder"), self.open_folder, False),
                        (tr("Help"), self.toggle_help, self.show_help),
                        (tr("Report a bug"), lambda: open_url(ISSUES_URL), False)]
@@ -2771,6 +2920,206 @@ class Mirror:
             crop.set_alpha(int(255 * enter))
         self.window.blit(crop, (ox, oy))
         self.buttons = buttons
+
+    # -- connect without a cable (wireless debugging) ---------------------
+
+    def open_pair(self):
+        import secrets
+        self.state = "pair"
+        self.home_since = self.fade_since = time.monotonic()
+        self.pair_fields = {"code": "", "addr": ""}
+        self.pair_focus = "code"
+        self.pair_code = None
+        self.pair_qr_name = "thor-mirror-" + secrets.token_hex(3)
+        self.pair_qr_pass = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789")
+                                    for _ in range(10))
+        self.pair_qr = Pairer("qr", self.pair_qr_pass, name=self.pair_qr_name)
+        self.pair_qr_image = None
+        self.dirty = True
+
+    def close_pair(self):
+        for pairer in (getattr(self, "pair_qr", None), getattr(self, "pair_code", None)):
+            if pairer:
+                pairer.stop()
+        self.pair_qr = self.pair_code = None
+        self.state = "home"
+        self.home_since = self.fade_since = time.monotonic()
+        self.dirty = True
+
+    def start_code_pair(self):
+        code = self.pair_fields["code"]
+        if len(code) != 6:
+            self.toast("Type the 6 digits shown on the console")
+            return
+        addr = self.pair_fields["addr"].strip() or None
+        if addr and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+:\d+", addr):
+            self.toast("The address looks like 192.168.1.20:37123")
+            return
+        if self.pair_code:
+            self.pair_code.stop()
+        self.pair_code = Pairer("code", code, address=addr, minutes=1)
+        self.dirty = True
+
+    def pair_key(self, event):
+        """Typing in the pairing page."""
+        if event.key == pygame.K_ESCAPE:
+            self.close_pair()
+            return
+        if event.key == pygame.K_TAB:
+            self.pair_focus = "addr" if self.pair_focus == "code" else "code"
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self.start_code_pair()
+        elif event.key == pygame.K_BACKSPACE:
+            field = self.pair_focus
+            self.pair_fields[field] = self.pair_fields[field][:-1]
+        elif event.key == pygame.K_v and event.mod & pygame.KMOD_CTRL:
+            text = (get_pc_clipboard() or "").strip()
+            self.pair_fields[self.pair_focus] += text
+        else:
+            char = event.unicode
+            if self.pair_focus == "code" and char.isdigit() and len(self.pair_fields["code"]) < 6:
+                self.pair_fields["code"] += char
+            elif self.pair_focus == "addr" and (char.isdigit() or char in ".:") \
+                    and len(self.pair_fields["addr"]) < 21:
+                self.pair_fields["addr"] += char
+        self.dirty = True
+
+    def qr_surface(self, size):
+        """The QR code to scan on the console: WIFI:T:ADB;S:name;P:password;;"""
+        if self.pair_qr_image is None or self.pair_qr_image.get_width() != size:
+            try:
+                import segno
+                text = f"WIFI:T:ADB;S:{self.pair_qr_name};P:{self.pair_qr_pass};;"
+                matrix = segno.make(text, error="m", micro=False).matrix
+                cells = len(matrix) + 4                     # a white border
+                cell = max(1, size // cells)
+                image = pygame.Surface((cells * cell, cells * cell))
+                image.fill((255, 255, 255))
+                for row, line in enumerate(matrix):
+                    for col, dark in enumerate(line):
+                        if dark:
+                            image.fill((0, 0, 0), ((col + 2) * cell, (row + 2) * cell, cell, cell))
+                self.pair_qr_image = image
+            except Exception as exc:
+                log(f"QR code: {exc}")
+                self.pair_qr_image = pygame.Surface((size, size))
+                self.pair_qr_image.fill((60, 60, 70))
+        return self.pair_qr_image
+
+    def draw_pair(self, mouse):
+        win_w, win_h = self.window.get_size()
+        self.window.fill(BG)
+        now = time.monotonic()
+        width = min(820, win_w - 40)
+        x = (win_w - width) // 2
+        y = max(16, (win_h - 700) // 2)
+        held = pygame.mouse.get_pressed()[0]
+        buttons = []
+        back = Button((x, y, 110, 40), tr("Back"), self.close_pair, key="p:back")
+        back.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+        buttons.append(back)
+        title = self.title_font.render(tr("Connect without a cable"), True, TEXT)
+        self.window.blit(title, (x + 130, y))
+        y += 60
+
+        steps = [tr("On the console: Settings > About > tap Build number 7 times (only once)."),
+                 tr("Settings > System > Developer options > Wireless debugging: turn it on. "
+                    "The console and this PC must be on the same Wi-Fi."),
+                 tr("Tap Pair device with QR code and scan this code, or tap Pair device "
+                    "with pairing code and type the 6 digits here.")]
+        for i, step in enumerate(steps):
+            pygame.draw.circle(self.window, ACCENT, (x + 14, y + 12), 13)
+            number = self.small.render(str(i + 1), True, ACCENT_TEXT)
+            self.window.blit(number, number.get_rect(center=(x + 14, y + 12)))
+            for line in self.wrap(step, self.small, width - 40):
+                self.window.blit(self.small.render(line, True, TEXT), (x + 38, y + 1))
+                y += 23
+            y += 10
+        y += 6
+
+        # Left: the QR code. Right: the 6-digit code.
+        qr_size = min(260, (width - 40) // 2 - 20)
+        image = self.qr_surface(qr_size)
+        qr_rect = image.get_rect(topleft=(x, y))
+        pygame.draw.rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
+        self.window.blit(image, qr_rect)
+        caption = self.small.render(tr("Scan with the console"), True, MUTED)
+        self.window.blit(caption, caption.get_rect(midtop=(qr_rect.centerx, qr_rect.bottom + 14)))
+
+        col = x + qr_rect.w + 50
+        col_w = width - (col - x)
+        self.window.blit(self.font.render(tr("6-digit code"), True, (200, 200, 212)), (col, y))
+        fields = []
+        fy = y + 34
+        # six boxes for the code
+        box_w = min(52, (col_w - 50) // 6)
+        code = self.pair_fields["code"]
+        for i in range(6):
+            box = pygame.Rect(col + i * (box_w + 8), fy, box_w, 58)
+            focus = self.pair_focus == "code" and i == min(len(code), 5)
+            pygame.draw.rect(self.window, (40, 40, 50), box, border_radius=10)
+            pygame.draw.rect(self.window, ACCENT if focus else (70, 70, 84), box,
+                             width=2, border_radius=10)
+            if i < len(code):
+                digit = self.title_font.render(code[i], True, TEXT)
+                self.window.blit(digit, digit.get_rect(center=box.center))
+        fields.append(("code", pygame.Rect(col, fy, 6 * (box_w + 8), 58)))
+        fy += 76
+        self.window.blit(self.small.render(tr("Address (only if not found by itself)"),
+                                           True, MUTED), (col, fy))
+        fy += 26
+        addr_box = pygame.Rect(col, fy, min(300, col_w), 42)
+        pygame.draw.rect(self.window, (40, 40, 50), addr_box, border_radius=10)
+        pygame.draw.rect(self.window, ACCENT if self.pair_focus == "addr" else (70, 70, 84),
+                         addr_box, width=2, border_radius=10)
+        addr = self.pair_fields["addr"] or ""
+        shown = addr or "192.168.1.20:37123"
+        cursor = "|" if self.pair_focus == "addr" and int(now * 2) % 2 == 0 else ""
+        self.window.blit(self.font.render(shown + (cursor if addr else ""), True,
+                                          TEXT if addr else (90, 90, 102)),
+                         (addr_box.x + 12, addr_box.y + 8))
+        fields.append(("addr", addr_box))
+        fy += 58
+        pair = Button((col, fy, min(300, col_w), 50), tr("Pair"), self.start_code_pair,
+                      kind="go", key="p:pair")
+        pair.draw(self.window, self.font, mouse, self.anim, self.ripples, held)
+        buttons.append(pair)
+        for name, rect in fields:
+            def focus(name=name):
+                self.pair_focus = name
+            buttons.append(Button(rect, "", focus, kind="ghost", key=f"p:{name}"))
+
+        # Where it stands, colour coded
+        y = max(qr_rect.bottom + 50, fy + 70)
+        pairer = self.pair_code if self.pair_code else self.pair_qr
+        if pairer:
+            color = {"waiting": MUTED, "pairing": ACCENT, "connecting": ACCENT,
+                     "done": GOOD, "failed": BAD}[pairer.state]
+            if pairer.state in ("waiting", "pairing", "connecting"):
+                dots = "." * (1 + int(now * 2.5) % 3)
+                text = tr(pairer.status).rstrip(".") + dots
+            else:
+                text = tr(pairer.status)
+            pygame.draw.circle(self.window, color, (x + 8, y + 12), 7)
+            for line in self.wrap(text, self.font, width - 30):
+                self.window.blit(self.font.render(line, True, color), (x + 26, y))
+                y += 30
+            if pairer.state == "done":
+                go = Button((x, y + 10, width, 58), tr("Start"), self.pair_start, kind="go",
+                            key="p:start")
+                go.draw(self.window, self.title_font, mouse, self.anim, self.ripples, held)
+                buttons.append(go)
+            elif pairer is self.pair_qr and pairer.state == "failed":
+                again = Button((x, y + 10, 240, 44), tr("New QR code"), self.open_pair,
+                               key="p:again")
+                again.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+                buttons.append(again)
+        self.anim.moving = True                     # dots and cursor move
+        self.buttons = buttons
+
+    def pair_start(self):
+        self.close_pair()
+        self.start_mirror()
 
     def set_lang(self, lang):
         global LANG
@@ -2874,32 +3223,33 @@ class Mirror:
         items = [(tr("Menu"), self.go_home, False, None, "t:menu"),
                  (tr({"main": "Main screen", "bottom": "Bottom screen",
                       "both": "Both screens"}.get(self.screen_choice, "Main screen")),
-                  self.next_screen, False, None, "t:screen")]
+                  "screen", False, None, "t:screen")]
         if self.screen_choice == "both":
             items.append((tr({"stacked": "Stacked", "side": "Side by side",
                               "thor": "Thor view"}[self.layout]),
-                          self.toggle_layout, False, None, "t:layout"))
+                          "layout", False, None, "t:layout"))
             if self.layout == "thor":
                 items.append((tr("Set up buttons"), self.start_teach, bool(self.teach),
                               None, "t:teach"))
-        items += [(tr(QUALITIES[self.quality][0]), self.next_quality, False,
+        items += [(tr(QUALITIES[self.quality][0]), "quality", False,
                    QUALITY_COLORS[self.quality], "t:quality"),
-                  (f"{self.refresh} Hz", self.next_refresh, False,
+                  (f"{self.refresh} Hz", "refresh", False,
                    REFRESH_COLORS[self.refresh], "t:hz"),
                   (f"{tr('Sound')}: {tr({'console': 'Console', 'pc': 'PC', 'both': 'Both'}[self.sound])}",
-                   self.next_sound, False, None, "t:sound"),
+                   "sound", False, None, "t:sound"),
                   (f"{tr('Control')}: {tr('On' if self.control else 'Off')}",
-                   lambda: self.set_control(not self.control), False,
+                   "control", False,
                    GOOD if self.control else None, "t:control"),
                   (f"{tr('Screen')}: {screen_label(self.console_screen)}",
-                   self.next_console_screen, False,
+                   "console", False,
                    CONSOLE_SCREEN_COLORS[self.console_screen] if self.console_screen != "on"
                    else None, "t:console"),
                   (tr("Window") if self.fullscreen else tr("Full screen"),
                    self.toggle_fullscreen, False, None, "t:full")]
         gap, height = 8, 40
         widths = [max(96, self.small.size(text)[0] + (38 if dot else 26))
-                  for text, _, _, dot, _ in items]
+                  + (14 if isinstance(action, str) else 0)
+                  for text, action, _, dot, _ in items]
         rows, row, used = [], [], 0
         for item, w in zip(items, widths):
             if row and used + gap + w > win_w - 20:
@@ -2914,11 +3264,113 @@ class Mirror:
             total = sum(w for _, w in row) + gap * (len(row) - 1)
             x = (win_w - total) // 2
             for (text, action, selected, dot, key), w in row:
-                buttons.append(Button((x, y, w, height), text, action, selected,
-                                      dot=dot, key=key))
+                menu = action if isinstance(action, str) else None
+                if menu:                  # opens a list to choose directly
+                    action = (lambda m=menu: self.toggle_dropdown(m))
+                    selected = self.dropdown is not None and self.dropdown[0] == menu
+                button = Button((x, y, w, height), text, action, selected, dot=dot, key=key)
+                button.menu = menu
+                buttons.append(button)
                 x += w + gap
             y += height + 8
         self.toolbar_height = y - offset + 2
+        return buttons
+
+    # -- lists in the toolbar: choose directly --------------------------------
+
+    def dropdown_items(self, menu):
+        """[(label, action, chosen, colour dot)] for one toolbar list."""
+        if menu == "screen":
+            return [(tr(name), (lambda c=c: self.show_screens(c)), self.screen_choice == c, None)
+                    for c, name in (("main", "Main screen"), ("bottom", "Bottom screen"),
+                                    ("both", "Both screens"))]
+        if menu == "layout":
+            return [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
+                    for c, name in (("stacked", "Stacked"), ("side", "Side by side"),
+                                    ("thor", "Thor view"))]
+        if menu == "quality":
+            items = []
+            for q in QUALITY_ORDER:
+                label, _, usb, wifi = QUALITIES[q]
+                rate = wifi if self.mode == "wifi" else usb
+                items.append((f"{tr(label)}   {rate} Mbit/s", (lambda q=q: self.set_quality(q)),
+                              self.quality == q, QUALITY_COLORS[q]))
+            return items
+        if menu == "refresh":
+            return [("60 Hz", lambda: self.set_refresh(60), self.refresh == 60, REFRESH_COLORS[60]),
+                    ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120,
+                     REFRESH_COLORS[120])]
+        if menu == "sound":
+            return [(tr(name), (lambda c=c: self.set_sound(c)), self.sound == c, None)
+                    for c, name in (("console", "Console"), ("pc", "PC"), ("both", "Both"))]
+        if menu == "control":
+            return [(tr("Off"), lambda: self.set_control(False), not self.control, None),
+                    (tr("On"), lambda: self.set_control(True), self.control, GOOD)]
+        if menu == "console":
+            return [(screen_label(m), (lambda m=m: self.set_console_screen(m)),
+                     self.console_screen == m,
+                     CONSOLE_SCREEN_COLORS[m] if m != "on" else None)
+                    for m in ("on", "dark", "off")]
+        return []
+
+    def toggle_dropdown(self, menu):
+        if self.dropdown and self.dropdown[0] == menu:
+            self.dropdown = None
+        else:
+            self.dropdown = (menu, time.monotonic())
+        self.dirty = True
+
+    def draw_dropdown(self, toolbar, mouse, held):
+        """The open list, under its toolbar button. Returns its Buttons."""
+        if not self.dropdown:
+            return []
+        menu, since = self.dropdown
+        anchor = next((b for b in toolbar if b.menu == menu), None)
+        if anchor is None:
+            self.dropdown = None
+            return []
+        items = self.dropdown_items(menu)
+        item_h = 40
+        width = max(anchor.rect.w, max(self.small.size(t)[0] for t, _, _, _ in items) + 90)
+        x = min(max(8, anchor.rect.x), self.window.get_width() - width - 8)
+        y = anchor.rect.bottom + 6
+        opening = ease(min(1.0, (time.monotonic() - since) / 0.16))
+        if opening < 1:
+            self.anim.moving = True
+        height = 8 + item_h * len(items)
+        panel = pygame.Surface((width, height), pygame.SRCALPHA)
+        pygame.draw.rect(panel, (24, 24, 30, 245), panel.get_rect(), border_radius=12)
+        pygame.draw.rect(panel, (70, 70, 84, 255), panel.get_rect(), width=1, border_radius=12)
+        buttons = []
+        for i, (text, action, chosen, dot) in enumerate(items):
+            row = pygame.Rect(4, 4 + i * item_h, width - 8, item_h)
+            screen_row = row.move(x, y)
+            hover = self.anim.go(("dd", menu, i), 1.0 if screen_row.collidepoint(mouse) else 0.0, 20)
+            if chosen:
+                pygame.draw.rect(panel, (*ACCENT, 60), row, border_radius=9)
+            if hover > 0.01:
+                pygame.draw.rect(panel, (255, 255, 255, int(28 * hover + (12 if held else 0))),
+                                 row, border_radius=9)
+            left = row.x + 14
+            if dot:
+                pygame.draw.circle(panel, dot, (left + 5, row.centery), 6)
+            label = self.small.render(text, True, ACCENT if chosen else TEXT)
+            panel.blit(label, (left + 20, row.centery - label.get_height() // 2))
+            if chosen:                               # a check mark
+                cx, cy = row.right - 20, row.centery
+                pygame.draw.lines(panel, ACCENT, False,
+                                  [(cx - 6, cy), (cx - 2, cy + 4), (cx + 6, cy - 5)], 3)
+
+            def choose(action=action):
+                self.dropdown = None
+                action()
+            button = Button(screen_row, text, choose, kind="ghost", key=f"dd:{menu}:{i}")
+            buttons.append(button)
+        # opens with a quick unfold from the button
+        shown_h = max(1, int(height * opening))
+        part = panel.subsurface((0, 0, width, shown_h)).copy()
+        part.set_alpha(int(255 * opening))
+        self.window.blit(part, (x, y))
         return buttons
 
     def shown_boxes(self, targets):
@@ -2963,8 +3415,12 @@ class Mirror:
             held = pygame.mouse.get_pressed()[0]
             for button in buttons:
                 button.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+            listed = self.draw_dropdown(buttons, mouse, held)
             if self.toolbar_shown:
-                self.buttons = buttons
+                # the open list first: it lies over the picture and the toolbar
+                self.buttons = listed + buttons
+        else:
+            self.dropdown = None
 
     def draw_screens(self):
         targets = self.boxes()
@@ -3160,7 +3616,8 @@ class Mirror:
         if self.toast_text and now > self.toast_until + 0.4:
             self.toast_text = ""
             self.dirty = True
-        toolbar = self.state == "mirror" and (now - self.last_motion < 2.5)
+        toolbar = self.state == "mirror" and (now - self.last_motion < 2.5
+                                              or self.dropdown is not None)
         if toolbar != self.toolbar_shown:
             self.toolbar_shown = toolbar
             pygame.mouse.set_visible(toolbar or self.state == "home" or not self.fullscreen)
@@ -3178,8 +3635,11 @@ class Mirror:
 
         mouse = pygame.mouse.get_pos()
         win_w, win_h = self.window.get_size()
-        if self.state == "home":
-            self.draw_home(mouse)
+        if self.state in ("home", "pair"):
+            if self.state == "home":
+                self.draw_home(mouse)
+            else:
+                self.draw_pair(mouse)
             if self.toast_text:
                 self.draw_indicator(win_w, win_h)
         else:
@@ -3592,7 +4052,13 @@ class Mirror:
     def next_screen(self):
         """main -> bottom -> both -> main."""
         current = self.screen_choice if self.screen_choice in SCREEN_MODES else "main"
-        self.screen_choice = SCREEN_MODES[(SCREEN_MODES.index(current) + 1) % len(SCREEN_MODES)]
+        self.show_screens(SCREEN_MODES[(SCREEN_MODES.index(current) + 1) % len(SCREEN_MODES)])
+
+    def show_screens(self, choice):
+        """While mirroring: shows the main screen, the bottom one or both."""
+        if choice == self.screen_choice and self.views:
+            return
+        self.screen_choice = choice
         log(f"Showing: {SCREEN_NAMES[self.screen_choice]}.")
         self.toast(tr("Showing: {s}").format(s=tr({"main": "Main screen",
                                                       "bottom": "Bottom screen",
@@ -3613,7 +4079,10 @@ class Mirror:
 
     def toggle_layout(self):
         """Both screens: stacked -> side by side -> Thor view."""
-        self.layout = LAYOUTS[(LAYOUTS.index(self.layout) + 1) % len(LAYOUTS)]
+        self.choose_layout(LAYOUTS[(LAYOUTS.index(self.layout) + 1) % len(LAYOUTS)])
+
+    def choose_layout(self, layout):
+        self.layout = layout
         self.toast({"stacked": "Stacked, like on the console",
                     "side": "Side by side",
                     "thor": "Thor view: the console's buttons light up when you press them"}
@@ -3643,6 +4112,9 @@ class Mirror:
         return 1 if names == ["bottom"] else 0
 
     def mouse_down(self, event):
+        if self.dropdown and event.button == 1:
+            self.click(event.pos)           # the list takes the click
+            return
         if self.controlling() and not self.show_help \
                 and not any(b.rect.collidepoint(event.pos) for b in self.buttons):
             if event.button == 1:
@@ -3688,9 +4160,15 @@ class Mirror:
         for button in self.buttons:
             if button.enabled and button.rect.collidepoint(pos):
                 self.ripples.append((button.key, pos, time.monotonic()))
+                if self.dropdown and not button.menu and not button.key.startswith("dd:"):
+                    self.dropdown = None
                 button.action()
                 self.dirty = True
                 return
+        if self.dropdown:                   # a click elsewhere closes the list
+            self.dropdown = None
+            self.dirty = True
+            return
         if self.state == "mirror" and not self.controlling():
             now = time.monotonic()
             if now - self.last_click < 0.35:
@@ -3723,6 +4201,8 @@ class Mirror:
             elif event.type == pygame.MOUSEBUTTONUP:
                 self.mouse_up(event)
                 self.dirty = True
+            elif event.type == pygame.KEYDOWN and self.state == "pair":
+                self.pair_key(event)
             elif event.type == pygame.KEYDOWN and self.teach:
                 if event.key == pygame.K_ESCAPE:
                     self.cancel_teach()
@@ -3775,7 +4255,10 @@ class Mirror:
     def handle_key(self, key):
         """Keyboard shortcuts. Returns False to quit."""
         if key == pygame.K_ESCAPE:
-            if self.show_help:
+            if self.dropdown:
+                self.dropdown = None
+                self.dirty = True
+            elif self.show_help:
                 self.show_help = False
                 self.dirty = True
             elif self.fullscreen:
@@ -3893,6 +4376,8 @@ def main():
                 "Android SDK Platform Tools:\n"
                 "https://developer.android.com/tools/releases/platform-tools", error=True)
         return 1
+    # Finding consoles on the network (wireless debugging) needs adb's mDNS
+    os.environ.setdefault("ADB_MDNS_OPENSCREEN", "1")
     adb("start-server", timeout=15)
 
     if args.list_screens:

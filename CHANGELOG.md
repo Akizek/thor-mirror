@@ -11,6 +11,8 @@ All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https:
 - **Colour code** used everywhere: green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. Each quality, the refresh rate and the pictures per second have their colour, in the menu, the toolbar and the corner indicator.
 - **Update notice**: the menu tells you when a newer version is out on GitHub, with a Download button.
 - **Report a bug**: a button in the menu opens the GitHub issue page; after a crash, Thor Mirror offers to open it.
+- **Connect without a cable** (Android 11+ wireless debugging): *No cable? Pair* in the menu shows the steps, a QR code to scan with the console, or boxes for the 6-digit pairing code. Thor Mirror finds the console on the network by itself (mDNS), pairs, connects, and finds it again next time.
+- **Lists in the toolbar**: while mirroring, the screen, layout, quality, Hz, sound, control and console screen buttons open a list to choose directly, instead of going through every choice.
 - **Installer** (`ThorMirror-Setup-vX.Y.Z.exe`): installs for the current user without administrator rights, with a desktop shortcut, a Start menu entry and an uninstaller. The zip stays available for a portable use.
 - **Loading bar** at start with its steps: connecting, preparing the console, first picture.
 - **Corner indicator**: USB / Wi-Fi, quality and pictures per second in a small pill, faint until the mouse moves (`F` or *Info* hides it). Short messages appear there instead of over the picture.
