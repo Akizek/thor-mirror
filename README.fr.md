@@ -31,7 +31,9 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | 📋 **Presse-papiers partagé** | `Ctrl+V` colle le texte du PC sur la console ; ce que tu copies sur la console arrive dans le presse-papiers du PC. |
 | 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un petit indicateur dans le coin affiche USB / Wi-Fi, la qualité et les images par seconde. |
 | 🌙 **Écran de la console sombre ou éteint** | En option : *Dark* (rétroéclairage au minimum, les boutons de la console marchent) ou *Off* (écrans éteints, contrôle depuis le PC). Tout revient à la fin. |
-| 🧊 **Console plus fraîche** | La console tourne à 60 Hz pendant le miroir : elle chauffe beaucoup moins. Son réglage revient à la fin. |
+| 🧊 **60 Hz ou 120 Hz** | La console tourne à 60 Hz pendant le miroir (par défaut) et chauffe beaucoup moins, ou à 120 Hz pour l'image la plus fluide. Modifiable à tout moment ; son réglage revient à la fin. |
+| 🌍 **Anglais ou français** | Choisis la langue en haut du menu. |
+| 🎨 **Code couleur** | Vert = USB / frais / bon, bleu = Wi-Fi, doré = en cours ou ton choix, rouge = problème. |
 | 🪟 **Application simple** | Un menu, puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
 
 <p align="center">
@@ -41,8 +43,12 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 
 ## Télécharger
 
-1. Va dans [**Releases**](../../releases) et télécharge **`ThorMirror-…-windows.zip`**.
-2. Décompresse-le où tu veux. Tout est dedans : ni Python ni adb à installer.
+1. Va dans [**Releases**](../../releases) et télécharge **`ThorMirror-Setup-v….exe`**.
+2. Lance-le : Thor Mirror s'installe pour ton compte (sans droits administrateur), avec un **raccourci sur le bureau** et une entrée dans le menu Démarrer. Tout est dedans : ni Python ni adb à installer. Pour mettre à jour, lance le nouvel installateur : tes réglages sont gardés.
+
+Tu préfères sans installation ? Prends **`ThorMirror-…-windows.zip`** et décompresse-le où tu veux.
+
+Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHub.
 
 > [!TIP]
 > **« Windows a protégé votre ordinateur » ?** Thor Mirror n'est pas signé (un certificat est payant). Clique sur **Informations complémentaires** › **Exécuter quand même**. Tout le code source est dans ce dépôt.
@@ -61,7 +67,8 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 - **Bouge la souris** pour afficher les boutons : Menu, Écran, Qualité, Disposition, Son, Contrôle, Écran de la console éteint, Plein écran, Info.
 - Les changements de mode glissent en place, et la dernière image reste affichée pendant le redémarrage de la capture (toutes les 3 minutes) ou la bascule USB / Wi-Fi.
 - **Écran de la console** (menu ou barre du haut, `O`) : *Dark* met le rétroéclairage au minimum, les boutons et le tactile de la console continuent de marcher. *Off* éteint les écrans : sur l'AYN Thor ses boutons et son tactile s'endorment aussi, contrôle-la depuis le PC. Dans les deux cas l'image arrive sur le PC, et tout revient quand tu reviens au menu, fermes Thor Mirror ou changes l'option. Si Thor Mirror est tué, tout revient au démarrage suivant, ou appuie deux fois sur le bouton power.
-- **Console plus fraîche** (menu, activé par défaut) : 60 Hz sur la console pendant le miroir au lieu de 120 Hz, pour moins chauffer.
+- **Fréquence de la console** (menu, barre du haut ou `R`) : *60 Hz* (par défaut, chauffe moins) ou *120 Hz* (le plus fluide).
+- Un problème ? **Signaler un bug** dans le menu ouvre la page des issues GitHub ; joins `thor_mirror.log`.
 - **Débranche le câble** quand tu veux : l'image revient en Wi-Fi (PC et console sur le même réseau).
 - **`Échap`** revient au menu.
 
@@ -76,6 +83,7 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | `Q` · `1`–`4` | Qualité : suivante · Smooth / Balanced / Quality / Max |
 | `F` | Info dans le coin : USB / Wi-Fi, qualité, images par seconde |
 | `O` | Écran de la console : allumé › sombre › éteint (contrôle désactivé) |
+| `R` | Console à 60 Hz › 120 Hz (contrôle désactivé) |
 | `T` | Vue Thor : régler les petits boutons (contrôle désactivé) |
 | `H` / `F1` | Aide |
 

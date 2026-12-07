@@ -6,10 +6,15 @@ All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https:
 
 ### Added
 - **Console screen while mirroring** (menu, toolbar or `O`): *Stays on*, *Dark* or *Off*. *Dark* puts every screen's backlight at its lowest: the console's own buttons and touch keep working. *Off* turns both panels off for the most savings, but on the AYN Thor the console's own buttons and touch sleep with the panels: control it from the PC. The screens come back when mirroring ends, when the option changes or when Thor Mirror closes; if Thor Mirror is killed, at the next start. A firmware that lights a screen up by itself is overruled every 2 s.
-- **Cooler console** (on by default): the console's refresh rate is capped at 60 Hz while mirroring (the AYN Thor's top screen runs up to 120 Hz, so the video encoder had up to twice the work). Its own setting comes back at the end, even after a crash (at the next connection).
+- **Console refresh rate: 60 Hz or 120 Hz** (menu, toolbar or `R`, also while mirroring). 60 Hz by default: the AYN Thor's top screen runs up to 120 Hz, so the video encoder had up to twice the work and the console heated more. Its own setting comes back at the end, even after a crash (at the next connection).
+- **English or French**, chosen at the top of the menu (English by default).
+- **Colour code** used everywhere: green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. Each quality, the refresh rate and the pictures per second have their colour, in the menu, the toolbar and the corner indicator.
+- **Update notice**: the menu tells you when a newer version is out on GitHub, with a Download button.
+- **Report a bug**: a button in the menu opens the GitHub issue page; after a crash, Thor Mirror offers to open it.
+- **Installer** (`ThorMirror-Setup-vX.Y.Z.exe`): installs for the current user without administrator rights, with a desktop shortcut, a Start menu entry and an uninstaller. The zip stays available for a portable use.
 - **Loading bar** at start with its steps: connecting, preparing the console, first picture.
 - **Corner indicator**: USB / Wi-Fi, quality and pictures per second in a small pill, faint until the mouse moves (`F` or *Info* hides it). Short messages appear there instead of over the picture.
-- **A livelier menu**: the choices are segmented rows with a gold pill that slides to your choice, the layout row opens and closes smoothly, the page slides in, fits small windows by scaling down, and pages fade from one to the other. Buttons glow on hover, press in, and ripple where you click; the toolbar slides in and out.
+- **A simpler, livelier interface**: bigger text, shorter hints, the toolbar has short labels with colour dots and goes on two rows in a narrow window. In the menu, the choices are segmented rows with a gold pill that slides to your choice, the layout row opens and closes smoothly, the page slides in, fits small windows by scaling down, and pages fade from one to the other. Buttons glow on hover, press in, and ripple where you click; the toolbar slides in and out.
 
 ### Changed
 - Mode changes (screen, layout, full screen) are instant and animated: the pictures glide to their new place, a screen that appears fades in, with no black screen.

@@ -46,7 +46,9 @@ not copyrighted art), then remove this comment block:
 | 📋 **Shared clipboard** | `Ctrl+V` pastes the PC's text on the console; what you copy on the console lands in the PC's clipboard. |
 | 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A small corner indicator shows USB / Wi-Fi, the quality and the pictures per second. |
 | 🌙 **Console screen dark or off** | Optional: *Dark* (lowest backlight, the console's buttons still work) or *Off* (panels off, control it from the PC). Back to normal at the end. |
-| 🧊 **Cooler console** | The console runs at 60 Hz while mirroring, so it heats much less. Its own setting comes back at the end. |
+| 🧊 **60 Hz or 120 Hz** | The console runs at 60 Hz while mirroring (default), so it heats much less, or at 120 Hz for the smoothest picture. Change it any time; its own setting comes back at the end. |
+| 🌍 **English or French** | Pick the language at the top of the menu. |
+| 🎨 **Colour code** | Green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. |
 | 🪟 **Simple app** | A menu, then buttons over the picture when you move the mouse. Fits screens with Windows scaling. Remembers your choices. |
 
 <p align="center">
@@ -56,8 +58,12 @@ not copyrighted art), then remove this comment block:
 
 ## Download
 
-1. Go to [**Releases**](../../releases) and download **`ThorMirror-…-windows.zip`**.
-2. Unzip it anywhere. Everything needed is inside: no Python, no adb to install.
+1. Go to [**Releases**](../../releases) and download **`ThorMirror-Setup-v….exe`**.
+2. Run it: Thor Mirror is installed for your user (no administrator rights), with a **desktop shortcut** and a Start menu entry. Everything needed is inside: no Python, no adb to install. To update, run the new installer; your settings are kept.
+
+Prefer no installation? Take **`ThorMirror-…-windows.zip`** instead and unzip it anywhere.
+
+Thor Mirror tells you in its menu when a new version is out on GitHub.
 
 > [!TIP]
 > **"Windows protected your PC"?** Thor Mirror is not code-signed (a certificate is paid). Click **More info** › **Run anyway**. All the source code is in this repository.
@@ -76,7 +82,8 @@ not copyrighted art), then remove this comment block:
 - **Move the mouse** to show the buttons: Menu, Screen, Quality, Layout, Sound, Control, Console screen off, Full screen, Info.
 - Mode changes glide into place, and the last picture stays on screen while the capture restarts (every 3 minutes) or switches between USB and Wi-Fi.
 - **Console screen** (menu or toolbar, `O`): *Dark* puts the backlight at its lowest and the console's buttons and touch keep working. *Off* turns the panels off: on the AYN Thor its own buttons and touch then sleep too, so control it from the PC. The picture still comes to the PC either way, and the screens come back when you go back to the menu, close Thor Mirror or change the option. If Thor Mirror is killed, they come back at the next start, or press the console's power button twice.
-- **Cooler console** (menu, on by default): 60 Hz on the console while mirroring instead of up to 120 Hz, for less heat.
+- **Console refresh rate** (menu, toolbar or `R`): *60 Hz* (default, less heat) or *120 Hz* (smoothest).
+- Something wrong? **Report a bug** in the menu opens the GitHub issue page; attach `thor_mirror.log`.
 - **Unplug the cable** whenever you like: the picture comes back over Wi-Fi (the PC and the console must be on the same network).
 - **`Esc`** goes back to the menu.
 
@@ -91,6 +98,7 @@ not copyrighted art), then remove this comment block:
 | `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
 | `F` | Corner info: USB / Wi-Fi, quality, pictures per second |
 | `O` | Console screen: on › dark › off (control off) |
+| `R` | Console at 60 Hz › 120 Hz (control off) |
 | `T` | Thor view: set up the small buttons (control off) |
 | `H` / `F1` | Help |
 
