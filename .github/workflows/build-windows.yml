@@ -63,7 +63,7 @@ jobs:
 
       - name: Build ThorMirror.exe
         run: >
-          pyinstaller --noconfirm --clean --windowed --name ThorMirror
+          pyinstaller --noconfirm --clean --windowed --noupx --name ThorMirror
           --collect-binaries av --collect-submodules av --collect-data _sounddevice_data
           --icon docs/icon.ico --add-data "docs/icon-64.png;docs"
           --version-file version_info.txt
@@ -101,7 +101,9 @@ jobs:
       - name: Make the zip
         shell: pwsh
         run: |
-          $name = "ThorMirror-${{ github.ref_name }}-windows"
+          # a branch name such as "claude/x" has a slash: not allowed in a file name
+          $ref = "${{ github.ref_name }}" -replace '[\\/]', '-'
+          $name = "ThorMirror-$ref-windows"
           $out = "package/ThorMirror"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item -Recurse dist/ThorMirror/* $out/
@@ -114,18 +116,42 @@ jobs:
           if (Test-Path pt/platform-tools/NOTICE.txt) {
             Copy-Item pt/platform-tools/NOTICE.txt "$out/licenses/platform-tools-NOTICE.txt"
           }
+          # SHA-256 of every program file, to check a download against this build
+          Get-ChildItem $out -Recurse -Include *.exe, *.dll, *.jar | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $($_.Path.Substring((Resolve-Path $out).Path.Length + 1))" } |
+            Out-File -Encoding ascii "$out/SHA256SUMS.txt"
           Compress-Archive -Path $out -DestinationPath "$name.zip"
           "ZIP_NAME=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Make the installer (desktop shortcut, Start menu, uninstaller)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $version = (Select-String -Path thor_mirror.py -Pattern 'VERSION = "([0-9.]+)"').Matches[0].Groups[1].Value
+          & $iscc /Qp "/DAppVersion=$version" "/DSourceDir=..\package\ThorMirror" installer\thor-mirror.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "SETUP_NAME=ThorMirror-Setup-v$version.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Keep the installer as a download of this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThorMirror-Setup
+          path: ${{ env.SETUP_NAME }}
 
       - name: Keep the zip as a download of this run
         uses: actions/upload-artifact@v4
         with:
-          name: ThorMirror-windows
+          name: ThorMirror-windows-portable
           path: ${{ env.ZIP_NAME }}
 
       - name: Publish the Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ env.ZIP_NAME }}
+          files: |
+            ${{ env.SETUP_NAME }}
+            ${{ env.ZIP_NAME }}
           generate_release_notes: true

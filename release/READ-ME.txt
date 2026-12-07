@@ -83,7 +83,7 @@ SON ET CONTROLE
   clic molette = Accueil, clavier = touches de la console.
 
 QUALITE
-- Q ou 1-4 : Fluide / Equilibre / Qualite / Max. F : images par seconde. H : aide.
+- Q ou 1-4 : Fluide / Equilibre / Qualite / Max. F : indicateur (USB/Wi-Fi, qualite, images par seconde). O : ecran de la console eteint. H : aide.
 - Image saccadee : touche 1 ou 2, et USB si possible.
 - Fenetre trop grande : supprime settings.json dans ce dossier.
 
