@@ -101,7 +101,9 @@ jobs:
       - name: Make the zip
         shell: pwsh
         run: |
-          $name = "ThorMirror-${{ github.ref_name }}-windows"
+          # a branch name such as "claude/x" has a slash: not allowed in a file name
+          $ref = "${{ github.ref_name }}" -replace '[\\/]', '-'
+          $name = "ThorMirror-$ref-windows"
           $out = "package/ThorMirror"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item -Recurse dist/ThorMirror/* $out/
