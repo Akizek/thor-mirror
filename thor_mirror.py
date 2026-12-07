@@ -245,23 +245,30 @@ def prepare_usb(serial, fixed_ip=None):
 
 
 def connect_wifi(fixed_ip=None):
-    """Connects over Wi-Fi. Returns the adb serial (ip:port), or None."""
-    # Already connected over Wi-Fi (wireless debugging connects by itself)
+    """Connects over Wi-Fi. Returns the adb serial (ip:port), or None.
+    A console paired once with wireless debugging connects again without
+    any code: it is found on the network (mDNS), even when its port
+    changed after a restart. Only Wireless debugging needs to be on."""
+    # Already connected over Wi-Fi (adb often reconnects paired devices itself)
     for serial, state in list_devices():
         if state == "device" and is_network_serial(serial):
             return serial
     ip = fixed_ip or load_ip()
+    # Wireless debugging (Android 11+): the console announces its address
+    services = [address for _name, kind, address in mdns_services() if kind == "connect"]
+    services.sort(key=lambda address: not (ip and address.startswith(ip + ":")))
+    for target in services:
+        out = adb("connect", target, timeout=8)
+        if "connected to" in out and "failed" not in out and "cannot" not in out:
+            if adb("-s", target, "get-state", timeout=5).strip() == "device":
+                save_ip(target.split(":")[0])
+                return target
+    # adb over Wi-Fi turned on by Thor Mirror through USB (port 5555)
     if ip:
         target = f"{ip}:{WIFI_PORT}"
         adb("disconnect", target, timeout=5)
         if "connected to" in adb("connect", target, timeout=8):
             if adb("-s", target, "get-state", timeout=5).strip() == "device":
-                return target
-    # Fallback: Android 11+ wireless debugging, device paired before
-    for line in adb("mdns", "services", timeout=8).splitlines():
-        if "_adb-tls-connect" in line:
-            target = line.split()[-1]
-            if "connected to" in adb("connect", target, timeout=8):
                 return target
     return None
 
@@ -1537,6 +1544,8 @@ FR = {
     "Looking for the console...": "Recherche de la console...",
     "Plugged in by USB: ready, best picture.": "Branchée en USB : prête, meilleure image.",
     "Not on USB: Wi-Fi will be used ({ip}).": "Pas en USB : le Wi-Fi sera utilisé ({ip}).",
+    "{name} found on Wi-Fi ({ip}): ready, no cable or code needed.":
+        "{name} trouvée en Wi-Fi ({ip}) : prête, sans câble ni code.",
     "No console found. Plug it in by USB, or pair it without a cable.":
         "Aucune console trouvée. Branche-la en USB, ou associe-la sans câble.",
     "Screen": "Écran",
@@ -1957,10 +1966,10 @@ class Button:
         rect.y += int(2 * press)
         radius = min(18, rect.h // 2)
         # glow under the button, stronger on hover
-        glow = pygame.Surface((rect.w + 30, rect.h + 30), pygame.SRCALPHA)
-        pygame.draw.rect(glow, (*glow_color, int(18 + 40 * h)), glow.get_rect(),
-                         border_radius=radius + 12)
-        surface.blit(glow, (rect.x - 15, rect.y - 11))
+        glow = pygame.Surface((rect.w + 12, rect.h + 12), pygame.SRCALPHA)
+        pygame.draw.rect(glow, (*glow_color, int(10 + 45 * h)), glow.get_rect(),
+                         border_radius=radius + 6)
+        surface.blit(glow, (rect.x - 6, rect.y - 3))
         gradient_rect(surface, rect, top, bottom, radius)
         # light line along the top edge
         pygame.draw.rect(surface, mix(top, (255, 255, 255), 0.45),
@@ -2186,6 +2195,8 @@ class Mirror:
         self.home_map = (1.0, 0, 0)     # menu page: scale and position
         self.home_height = 900
         self.update = None              # (version, page) of a newer Release
+        self.wifi_found = None          # (serial, model) of the console on Wi-Fi
+        self.models = {}
         self.fade_since = time.monotonic()  # fade from black between pages
         self.show_help = False
         self.dirty = True
@@ -2277,8 +2288,11 @@ class Mirror:
     # -- connection ------------------------------------------------------
 
     def _watch_usb(self):
-        """Background thread: checks every 2 s whether the device is on USB."""
+        """Background thread: checks every 2 s whether the device is on USB.
+        On the menu without USB, it also looks for the console on Wi-Fi and
+        connects to a paired one by itself (no code needed again)."""
         adb("start-server", timeout=15)
+        last_wifi = 0.0
         while True:
             usb = find_usb(self.args.serial)
             if usb != self.usb or not self.usb_checked:
@@ -2286,7 +2300,33 @@ class Mirror:
                 self.usb_checked = True
                 if self.state == "home":
                     self.dirty = True
+            if self.state == "home" and not usb and time.monotonic() - last_wifi > 5:
+                last_wifi = time.monotonic()
+                found = self._look_on_wifi()
+                if found != self.wifi_found:
+                    self.wifi_found = found
+                    self.dirty = True
+            elif usb and self.wifi_found:
+                self.wifi_found = None
             time.sleep(2)
+
+    def _look_on_wifi(self):
+        """(serial or address, model or None) of the console on Wi-Fi, or None."""
+        serial = None
+        for candidate, state in list_devices():
+            if state == "device" and is_network_serial(candidate):
+                serial = candidate
+                break
+        if serial is None:
+            serial = connect_wifi(self.args.ip) if mdns_services() else None
+        if serial is None:
+            return None
+        model = self.models.get(serial)
+        if model is None:
+            model = adb("-s", serial, "shell", "getprop ro.product.model", timeout=5).strip()
+            model = model if model and "error" not in model.lower() else ""
+            self.models[serial] = model
+        return serial, model
 
     def _check_update(self):
         """Background: is there a newer version on GitHub?"""
@@ -2643,6 +2683,13 @@ class Mirror:
             return (tr("Looking for the console..."), MUTED)
         if self.usb:
             return (tr("Plugged in by USB: ready, best picture."), GOOD)
+        if self.wifi_found:
+            serial, model = self.wifi_found
+            name = model or tr("Console")
+            if model and "thor" in model.lower() and "ayn" not in model.lower():
+                name = "AYN " + model
+            return (tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
+                name=name, ip=serial.split(":")[0] if ":" in serial else serial), WIFI)
         ip = self.args.ip or load_ip()
         if ip:
             return (tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip), WIFI)
@@ -3013,10 +3060,11 @@ class Mirror:
 
         # The two big buttons: Start, and Connect without a cable
         y += 6
-        start_w = int(width * 0.62)
+        gap = 28
+        start_w = int((width - gap) * 0.62)
         start = Button((x, y, start_w, 72), tr("Start"), self.start_mirror, kind="hero",
                        enabled=not self.busy, key="Start")
-        pair = Button((x + start_w + 16, y, width - start_w - 16, 72),
+        pair = Button((x + start_w + gap, y, width - start_w - gap, 72),
                       tr("Without a cable"), self.open_pair, kind="hero2",
                       enabled=not self.busy, key="Pair")
         start.draw(page, self.title_font, mouse, self.anim, self.ripples, held)
