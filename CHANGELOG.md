@@ -2,6 +2,34 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-07
+
+### Added
+- **Console screen while mirroring** (menu, toolbar or `O`): *Stays on*, *Dark* or *Off*. *Dark* puts every screen's backlight at its lowest: the console's own buttons and touch keep working. *Off* turns both panels off for the most savings, but on the AYN Thor the console's own buttons and touch sleep with the panels: control it from the PC. The screens come back when mirroring ends, when the option changes or when Thor Mirror closes; if Thor Mirror is killed, at the next start. A firmware that lights a screen up by itself is overruled every 2 s.
+- **Console refresh rate: 60 Hz or 120 Hz** (menu, toolbar or `R`, also while mirroring). 60 Hz by default: the AYN Thor's top screen runs up to 120 Hz, so the video encoder had up to twice the work and the console heated more. Its own setting comes back at the end, even after a crash (at the next connection).
+- **English or French**, chosen at the top of the menu (English by default).
+- **Colour code** used everywhere: green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. Each quality, the refresh rate and the pictures per second have their colour, in the menu, the toolbar and the corner indicator.
+- **Update notice**: the menu tells you when a newer version is out on GitHub, with a Download button.
+- **Report a bug**: a button in the menu opens the GitHub issue page; after a crash, Thor Mirror offers to open it.
+- **Connect without a cable** (Android 11+ wireless debugging): *Without a cable* in the menu shows the steps and big boxes for the 6-digit pairing code (no camera needed, made for the AYN Thor); a QR code is offered for devices with a camera. If the network search fails, type the IP address & port shown on the console. Thor Mirror finds the console on the network by itself (mDNS), pairs, connects, and finds it again next time. The code is asked only once (Android's security): afterwards, with *Wireless debugging* on, the menu shows "AYN Thor found on Wi-Fi" and Start connects with no cable and no code, even if the console's port changed after a restart.
+- **Lists in the toolbar**: while mirroring, the screen, layout, quality, Hz, sound, control and console screen buttons open a list to choose directly, instead of going through every choice.
+- **Installer** (`ThorMirror-Setup-vX.Y.Z.exe`): installs for the current user without administrator rights, with a desktop shortcut, a Start menu entry and an uninstaller. The zip stays available for a portable use.
+- **Loading bar** at start with its steps: connecting, preparing the console, first picture.
+- **Corner indicator**: USB / Wi-Fi, quality and pictures per second in a small pill, faint until the mouse moves (`F` or *Info* hides it). Short messages appear there instead of over the picture.
+- **A simpler, livelier interface**: bigger text, shorter hints, the toolbar has short labels with colour dots and goes on two rows in a narrow window. In the menu, the choices are segmented rows with a gold pill that slides to your choice, the layout row opens and closes smoothly, the page slides in, fits small windows by scaling down, and pages fade from one to the other. Buttons glow on hover, press in, and ripple where you click; the toolbar slides in and out.
+- **Screenshots** in README.md and README.fr.md (`docs/screenshots/`), with a made-up demo picture on the console.
+
+### Changed
+- Mode changes (screen, layout, full screen) are instant and animated: the pictures glide to their new place, a screen that appears fades in, with no black screen.
+- The picture starts sooner: sound, control and screen off start in the background instead of before the picture, and the screens of the console are read once per connection.
+- Sound or control changes no longer restart the picture.
+- Less work on the console: the shared clipboard is checked once a second instead of twice.
+- Fewer hidden processes on the PC: the USB check every 2 s asks the adb server directly instead of starting `adb.exe` each time, which antivirus behaviour checks can find suspicious. The package is built without UPX packing and comes with `SHA256SUMS.txt`.
+
+### Fixed
+- The bottom screen could be shown very small or out of shape after a mode change: the layout was computed from the displayed picture's size instead of the console's. The last picture is now resized at once on every change of mode, window or full screen.
+- "Waiting for the picture..." could stay a long time while playing: the last picture now stays on screen during the 3-minute restart (the next recording starts just before the limit) and during USB / Wi-Fi switches, a capture that sends nothing is started again after 2.5 s, and a screen whose picture has not arrived yet no longer hides the other one.
+
 ## [0.8.2] - 2026-12-01
 
 ### Fixed

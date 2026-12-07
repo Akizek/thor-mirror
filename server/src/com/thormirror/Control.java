@@ -98,7 +98,7 @@ final class Control {
         }
     }
 
-    /** Sends what is copied on the console to the PC (checked twice a second). */
+    /** Sends what is copied on the console to the PC (checked once a second). */
     private static Thread watchClipboard(final OutputStream out) {
         Thread thread = new Thread(new Runnable() {
             @Override
@@ -106,7 +106,7 @@ final class Control {
                 String last = Clipboard.getText();    // not the old content
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
-                        Thread.sleep(500);
+                        Thread.sleep(1000);
                     } catch (InterruptedException e) {
                         return;
                     }

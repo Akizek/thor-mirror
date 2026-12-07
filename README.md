@@ -24,15 +24,12 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
 > [!NOTE]
 > **Mainly tested on the AYN Thor** (Snapdragon 8 Gen 2, Android 13). Other Android devices should work but are not tested yet: [tell us how it goes](../../issues/new/choose).
 
-<!--
-Screenshots: add your own pictures to docs/screenshots/ (use a plain wallpaper,
-not copyrighted art), then remove this comment block:
-
 <p align="center">
-  <img src="docs/screenshots/menu.png" width="45%" alt="The menu">
-  <img src="docs/screenshots/both-screens.png" width="45%" alt="Both screens">
+  <img src="docs/screenshots/en/home.png" width="32%" alt="The menu">
+  <img src="docs/screenshots/en/thor-view.png" width="32%" alt="Mirroring both screens in Thor view">
+  <img src="docs/screenshots/en/wireless.png" width="32%" alt="Connect without a cable with the 6-digit code">
 </p>
--->
+<p align="center"><sub>The menu · Both screens in Thor view (made-up demo picture) · Connect without a cable</sub></p>
 
 ## Features
 
@@ -44,7 +41,11 @@ not copyrighted art), then remove this comment block:
 | 🔊 **Sound where you want it** | On the console, on the PC (the console goes silent), or on both. |
 | 🖱️ **Control from the PC** | Mouse = touch on the screen under it, right click = Back, middle click = Home, keyboard = keys. |
 | 📋 **Shared clipboard** | `Ctrl+V` pastes the PC's text on the console; what you copy on the console lands in the PC's clipboard. |
-| 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A frame counter shows the fluidity. |
+| 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A small corner indicator shows USB / Wi-Fi, the quality and the pictures per second. |
+| 🌙 **Console screen dark or off** | Optional: *Dark* (lowest backlight, the console's buttons still work) or *Off* (panels off, control it from the PC). Back to normal at the end. |
+| 🧊 **60 Hz or 120 Hz** | The console runs at 60 Hz while mirroring (default), so it heats much less, or at 120 Hz for the smoothest picture. Change it any time; its own setting comes back at the end. |
+| 🌍 **English or French** | Pick the language at the top of the menu. |
+| 🎨 **Colour code** | Green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. |
 | 🪟 **Simple app** | A menu, then buttons over the picture when you move the mouse. Fits screens with Windows scaling. Remembers your choices. |
 
 <p align="center">
@@ -54,8 +55,14 @@ not copyrighted art), then remove this comment block:
 
 ## Download
 
-1. Go to [**Releases**](../../releases) and download **`ThorMirror-…-windows.zip`**.
-2. Unzip it anywhere. Everything needed is inside: no Python, no adb to install.
+1. Go to [**Releases**](../../releases) and download **`ThorMirror-Setup-v….exe`**.
+2. Run it: Thor Mirror is installed for your user (no administrator rights), with a **desktop shortcut** and a Start menu entry. Everything needed is inside: no Python, no adb to install. To update, run the new installer; your settings are kept.
+
+**No cable?** On Android 11+, click **Without a cable** in the menu, turn on *Wireless debugging* on the console (same Wi-Fi as the PC), tap *Pair device with pairing code* and type the 6-digit code in Thor Mirror (no camera needed; a QR code is there too for devices that have one). The code is needed only once (Android's security). Afterwards, as long as *Wireless debugging* is on, Thor Mirror finds the console on the Wi-Fi by itself ("AYN Thor found on Wi-Fi") and connects with no cable and no code, even if its port changed.
+
+Prefer no installation? Take **`ThorMirror-…-windows.zip`** instead and unzip it anywhere.
+
+Thor Mirror tells you in its menu when a new version is out on GitHub.
 
 > [!TIP]
 > **"Windows protected your PC"?** Thor Mirror is not code-signed (a certificate is paid). Click **More info** › **Run anyway**. All the source code is in this repository.
@@ -71,7 +78,11 @@ not copyrighted art), then remove this comment block:
 
 ### While mirroring
 
-- **Move the mouse** to show the buttons: Menu, Screen, Quality, Sound, Control, Full screen, FPS.
+- **Move the mouse** to show the buttons: Menu, Screen, Quality, Layout, Sound, Control, Console screen off, Full screen, Info.
+- Mode changes glide into place, and the last picture stays on screen while the capture restarts (every 3 minutes) or switches between USB and Wi-Fi.
+- **Console screen** (menu or toolbar, `O`): *Dark* puts the backlight at its lowest and the console's buttons and touch keep working. *Off* turns the panels off: on the AYN Thor its own buttons and touch then sleep too, so control it from the PC. The picture still comes to the PC either way, and the screens come back when you go back to the menu, close Thor Mirror or change the option. If Thor Mirror is killed, they come back at the next start, or press the console's power button twice.
+- **Console refresh rate** (menu, toolbar or `R`): *60 Hz* (default, less heat) or *120 Hz* (smoothest).
+- Something wrong? **Report a bug** in the menu opens the GitHub issue page; attach `thor_mirror.log`.
 - **Unplug the cable** whenever you like: the picture comes back over Wi-Fi (the PC and the console must be on the same network).
 - **`Esc`** goes back to the menu.
 
@@ -84,7 +95,9 @@ not copyrighted art), then remove this comment block:
 | `B` | Main screen › bottom screen › both screens |
 | `L` | Both screens: stacked › side by side › Thor view |
 | `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
-| `F` | Frame counter |
+| `F` | Corner info: USB / Wi-Fi, quality, pictures per second |
+| `O` | Console screen: on › dark › off (control off) |
+| `R` | Console at 60 Hz › 120 Hz (control off) |
 | `T` | Thor view: set up the small buttons (control off) |
 | `H` / `F1` | Help |
 
@@ -122,7 +135,9 @@ Some apps forbid capturing their sound: they stay silent on the PC.
 > 1. *Windows Security › Virus & threat protection › Manage settings › Exclusions › Add an exclusion › Folder*, and pick the Thor Mirror folder.
 > 2. *Protection history* › the alert › *Actions › Restore*.
 >
-> Reports to Microsoft help remove the false alert for everyone: [submit the file](https://www.microsoft.com/wdsi/filesubmission) as a software developer or user.
+> Reports to Microsoft help remove the false alert for everyone: [submit the file](https://www.microsoft.com/wdsi/filesubmission) as a software developer or user. `SHA256SUMS.txt` in the zip lets you check that your files are the ones built by GitHub.
+>
+> Only a code-signing certificate makes the blue "Windows protected your PC" screen go away for good; Thor Mirror does not have one yet.
 
 | Problem | Try |
 |---|---|
@@ -157,9 +172,9 @@ With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror dr
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 
-## Limits (version 0.7)
+## Limits (version 0.9)
 
-- The picture comes from Android's own recorder: it restarts every 3 minutes (a short freeze is possible), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
+- The picture comes from Android's own recorder: it restarts every 3 minutes (the next recording starts just before, so the picture goes on), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
 - Control: one finger (no pinch yet), keyboard keys; no gamepad yet.
 
 See the [changelog](CHANGELOG.md) for what changed in each version.

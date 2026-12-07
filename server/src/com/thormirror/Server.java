@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
  *   "AUDIO pc"   -> the device's sound, the device stays silent
  *   "AUDIO both" -> the device's sound, the device keeps playing it
  *   "CONTROL"    -> touch and key events from the PC
+ *   "POWER"      -> turns the device's screens off / on while mirroring
  *
  * It stops by itself when the PC closes every connection.
  * License: MIT. Written with the help of an AI assistant.
@@ -28,7 +29,7 @@ import java.nio.charset.StandardCharsets;
 public final class Server {
 
     public static final String SOCKET_NAME = "thormirror";
-    public static final String VERSION = "0.8.0";
+    public static final String VERSION = "0.9.0";
 
     private static final Object LOCK = new Object();
     private static int clients = 0;
@@ -59,6 +60,14 @@ public final class Server {
             System.exit(1);
             return;
         }
+        // Screens left off by a run that was killed: on again.
+        Power.restoreAfterCrash();
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Power.restore();
+            }
+        }));
         System.out.println("READY " + VERSION);
         System.out.flush();
         startWatchdog();
@@ -125,6 +134,7 @@ public final class Server {
         synchronized (LOCK) {
             clients--;
             if (clients <= 0) {
+                Power.restore();
                 System.out.println("BYE");
                 System.out.flush();
                 System.exit(0);
@@ -144,6 +154,8 @@ public final class Server {
             AudioCapture.serve(out, keepOnDevice);
         } else if (request.startsWith("CONTROL")) {
             Control.serve(in, out);
+        } else if (request.startsWith("POWER")) {
+            Power.serve(in, out);
         } else {
             out.write(("ERR unknown request\n").getBytes(StandardCharsets.US_ASCII));
         }

@@ -1,8 +1,7 @@
 # Screenshots
 
-Put screenshots of Thor Mirror here (PNG), then show them in the main README
-(see the commented block near its top).
+Screenshots of Thor Mirror shown in the READMEs: `en/` for README.md, `fr/` for README.fr.md
+(`home.png`, `thor-view.png`, `wireless.png`).
 
-Suggested names: `menu.png`, `both-screens.png`, `bottom-screen.png`.
-
-Use a plain wallpaper and no copyrighted game or anime art.
+The console pictures are a made-up demo image. Use a plain wallpaper and no copyrighted
+game or anime art if you replace them.
