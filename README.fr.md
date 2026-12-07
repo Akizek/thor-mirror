@@ -29,7 +29,8 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | 🔊 **Le son où tu veux** | Sur la console, sur le PC (la console se tait), ou les deux. |
 | 🖱️ **Contrôle depuis le PC** | Souris = toucher l'écran, clic droit = Retour, clic molette = Accueil, clavier = touches. |
 | 📋 **Presse-papiers partagé** | `Ctrl+V` colle le texte du PC sur la console ; ce que tu copies sur la console arrive dans le presse-papiers du PC. |
-| 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un compteur affiche la fluidité. |
+| 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un petit indicateur dans le coin affiche USB / Wi-Fi, la qualité et les images par seconde. |
+| 🌙 **Écran de la console éteint** | En option : l'écran de la console s'éteint pendant le miroir (moins de chaleur, plus de batterie) et se rallume à la fin. |
 | 🪟 **Application simple** | Un menu, puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
 
 <p align="center">
@@ -56,7 +57,9 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 
 ### Pendant le miroir
 
-- **Bouge la souris** pour afficher les boutons : Menu, Écran, Qualité, Son, Contrôle, Plein écran, FPS.
+- **Bouge la souris** pour afficher les boutons : Menu, Écran, Qualité, Disposition, Son, Contrôle, Écran de la console éteint, Plein écran, Info.
+- Les changements de mode glissent en place, et la dernière image reste affichée pendant le redémarrage de la capture (toutes les 3 minutes) ou la bascule USB / Wi-Fi.
+- **Écran de la console éteint** (menu ou barre du haut, `O`) : seuls les écrans s'éteignent, la console continue de tourner et l'image arrive toujours sur le PC. Ils se rallument quand tu reviens au menu, fermes Thor Mirror ou désactives l'option. Si Thor Mirror est tué, l'écran se rallume au démarrage suivant, ou appuie deux fois sur le bouton power de la console.
 - **Débranche le câble** quand tu veux : l'image revient en Wi-Fi (PC et console sur le même réseau).
 - **`Échap`** revient au menu.
 
@@ -69,7 +72,8 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | `B` | Écran principal › écran du bas › les deux |
 | `L` | Les deux écrans : superposés › côte à côte › vue Thor |
 | `Q` · `1`–`4` | Qualité : suivante · Smooth / Balanced / Quality / Max |
-| `F` | Compteur d'images |
+| `F` | Info dans le coin : USB / Wi-Fi, qualité, images par seconde |
+| `O` | Écran de la console éteint / allumé (contrôle désactivé) |
 | `T` | Vue Thor : régler les petits boutons (contrôle désactivé) |
 | `H` / `F1` | Aide |
 
@@ -102,7 +106,7 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 |---|---|
 | « Device not found » | Branche en USB avec un câble **de données** et accepte la demande de débogage sur la console. |
 | Rien en Wi-Fi | Après un redémarrage de la console, branche-la une fois en USB. Vérifie que les deux sont sur le même réseau. |
-| Image saccadée | Choisis *Smooth* ou *Balanced* et passe en USB. `F` affiche les images par seconde (peu sur un écran immobile : c'est normal). |
+| Image saccadée | Choisis *Smooth* ou *Balanced* et passe en USB. L'indicateur (`F`) affiche les images par seconde (peu sur un écran immobile : c'est normal). |
 | Pas de son sur le PC | Vérifie que `thor-mirror-server.jar` est à côté de `ThorMirror.exe`. Certaines applis bloquent la capture. |
 | Fenêtre trop grande ou floue | Supprime `settings.json` à côté de l'application. |
 | Autre chose | Ouvre une [issue](../../issues/new/choose) avec le fichier `thor_mirror.log` (à côté de l'application). |
@@ -115,9 +119,9 @@ Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirr
 
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 
-## Limites (version 0.7)
+## Limites (version 0.9)
 
-- L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (court figement possible) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
+- L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (l'enregistrement suivant démarre juste avant, l'image continue) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
 - Contrôle : un doigt (pas encore de pincement), touches du clavier ; pas encore de manette.
 
 Le [journal des versions](CHANGELOG.md) détaille les changements.

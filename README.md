@@ -44,7 +44,8 @@ not copyrighted art), then remove this comment block:
 | 🔊 **Sound where you want it** | On the console, on the PC (the console goes silent), or on both. |
 | 🖱️ **Control from the PC** | Mouse = touch on the screen under it, right click = Back, middle click = Home, keyboard = keys. |
 | 📋 **Shared clipboard** | `Ctrl+V` pastes the PC's text on the console; what you copy on the console lands in the PC's clipboard. |
-| 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A frame counter shows the fluidity. |
+| 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A small corner indicator shows USB / Wi-Fi, the quality and the pictures per second. |
+| 🌙 **Console screen off** | Optional: the console's screen goes dark while mirroring (less heat, longer battery) and lights up again at the end. |
 | 🪟 **Simple app** | A menu, then buttons over the picture when you move the mouse. Fits screens with Windows scaling. Remembers your choices. |
 
 <p align="center">
@@ -71,7 +72,9 @@ not copyrighted art), then remove this comment block:
 
 ### While mirroring
 
-- **Move the mouse** to show the buttons: Menu, Screen, Quality, Sound, Control, Full screen, FPS.
+- **Move the mouse** to show the buttons: Menu, Screen, Quality, Layout, Sound, Control, Console screen off, Full screen, Info.
+- Mode changes glide into place, and the last picture stays on screen while the capture restarts (every 3 minutes) or switches between USB and Wi-Fi.
+- **Console screen off** (menu or toolbar, `O`): only the panels go dark, the console keeps running and the picture still comes to the PC. It lights up again when you go back to the menu, close Thor Mirror or turn the option off. If Thor Mirror is killed, the screen lights up at the next start, or press the console's power button twice.
 - **Unplug the cable** whenever you like: the picture comes back over Wi-Fi (the PC and the console must be on the same network).
 - **`Esc`** goes back to the menu.
 
@@ -84,7 +87,8 @@ not copyrighted art), then remove this comment block:
 | `B` | Main screen › bottom screen › both screens |
 | `L` | Both screens: stacked › side by side › Thor view |
 | `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
-| `F` | Frame counter |
+| `F` | Corner info: USB / Wi-Fi, quality, pictures per second |
+| `O` | Console screen off / on (control off) |
 | `T` | Thor view: set up the small buttons (control off) |
 | `H` / `F1` | Help |
 
@@ -157,9 +161,9 @@ With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror dr
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 
-## Limits (version 0.7)
+## Limits (version 0.9)
 
-- The picture comes from Android's own recorder: it restarts every 3 minutes (a short freeze is possible), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
+- The picture comes from Android's own recorder: it restarts every 3 minutes (the next recording starts just before, so the picture goes on), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
 - Control: one finger (no pinch yet), keyboard keys; no gamepad yet.
 
 See the [changelog](CHANGELOG.md) for what changed in each version.

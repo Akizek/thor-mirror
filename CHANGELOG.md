@@ -2,6 +2,23 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-07
+
+### Added
+- **Console screen off** (optional): in the menu, the toolbar or with `O`, the console's screens go dark while mirroring, for less heat and a longer battery. The console keeps running and the picture still comes to the PC. The screens light up again when mirroring ends, when the option is turned off or when Thor Mirror closes; if Thor Mirror is killed, they light up at the next start.
+- **Loading bar** at start with its steps: connecting, preparing the console, first picture.
+- **Corner indicator**: USB / Wi-Fi, quality and pictures per second in a small pill, faint until the mouse moves (`F` or *Info* hides it). Short messages appear there instead of over the picture.
+- **Lively buttons**: hover glow and shadow, pressed-in effect, a ripple where you click, smooth colour changes; the toolbar slides in and out.
+
+### Changed
+- Mode changes (screen, layout, full screen) are instant and animated: the pictures glide to their new place, a screen that appears fades in, with no black screen.
+- The picture starts sooner: sound, control and screen off start in the background instead of before the picture, and the screens of the console are read once per connection.
+- Sound or control changes no longer restart the picture.
+
+### Fixed
+- The bottom screen could be shown very small or out of shape after a mode change: the layout was computed from the displayed picture's size instead of the console's. The last picture is now resized at once on every change of mode, window or full screen.
+- "Waiting for the picture..." could stay a long time while playing: the last picture now stays on screen during the 3-minute restart (the next recording starts just before the limit) and during USB / Wi-Fi switches, a capture that sends nothing is started again after 2.5 s, and a screen whose picture has not arrived yet no longer hides the other one.
+
 ## [0.8.2] - 2026-12-01
 
 ### Fixed

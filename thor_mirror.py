@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.8.2"
+VERSION = "0.9.0"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -71,6 +71,11 @@ WIFI_PORT = 5555
 # screenrecord stops by itself after this many seconds (Android's limit);
 # the stream is started again right away.
 TIME_LIMIT = 180
+# The next recording starts this many seconds before the limit, so the
+# picture goes on without a break when the old one stops.
+HANDOVER = 3
+# No picture at all after this many seconds: the capture is started again.
+FIRST_PICTURE_WAIT = 2.5
 
 # Quality presets: (label, picture scale, Mbit/s over USB, Mbit/s over Wi-Fi)
 # The picture is always recorded at the screen's own size: asking Android's
@@ -324,9 +329,9 @@ class Stream:
         self.errors = []
         self.alive = True
         self.target = None          # (w, h) wanted by the window
-        self.latest = None          # (number, rgb array, (w, h))
-        self.last_frame = None      # newest decoded frame, for resizes
-        self.source_size = None
+        self.latest = None          # (number, rgb array, (w, h), frame)
+        self.received = 0           # bytes received
+        self.first_frame_at = None  # when the first picture was decoded
         self.decoded = 0            # frames decoded, for the FPS counter
         self.broken = False
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -343,6 +348,7 @@ class Stream:
                 data = self.proc.stdout.read(65536)
                 if not data:
                     break
+                self.received += len(data)
                 newest = None
                 try:
                     for packet in decoder.parse(data):
@@ -353,11 +359,11 @@ class Stream:
                     continue
                 if newest is None:
                     continue
-                self.last_frame = newest
-                self.source_size = (newest.width, newest.height)
-                w, h = self.target or self.source_size
+                if self.first_frame_at is None:
+                    self.first_frame_at = time.monotonic()
+                w, h = self.target or (newest.width, newest.height)
                 number += 1
-                self.latest = (number, to_rgb(newest, w, h), (w, h))
+                self.latest = (number, to_rgb(newest, w, h), (w, h), newest)
         except (OSError, ValueError):
             pass
         except Exception as exc:
@@ -379,6 +385,7 @@ class Stream:
         return time.monotonic() - self.started
 
     def stop(self):
+        self.alive = False
         try:
             self.proc.kill()
         except OSError:
@@ -386,43 +393,89 @@ class Stream:
 
 
 class View:
-    """One screen on the PC side: its stream and the picture shown."""
+    """One screen on the PC side: its stream and the picture shown.
+
+    The last picture, its decoded frame and the screen's size are kept when
+    the stream ends (3-minute limit, USB <-> Wi-Fi, new quality...), so the
+    picture stays on screen and can be resized at once, even when the
+    console sends nothing new because nothing moves."""
 
     def __init__(self, name):
         self.name = name
         self.stream = None
+        self.next_stream = None     # takes over when it has its first picture
+        self.params = None          # (serial, bitrate, size, screen id)
         self.shown = 0              # number of the picture shown
         self.surface = None
         self.rgb = None             # keeps the array alive for the surface
+        self.frame = None           # newest decoded frame, for resizes
+        self.source_size = None     # size of the console's picture
+        self.retries = 0            # captures started again for lack of picture
+
+    def start(self, serial, bitrate, size, screen_id):
+        """Starts a capture. A running one keeps going until the new one has
+        its first picture, so the window never goes black meanwhile."""
+        self.params = (serial, bitrate, size, screen_id)
+        new = Stream(serial, bitrate, size, screen_id, self.name)
+        if self.next_stream:
+            self.next_stream.stop()
+        if self.stream and self.stream.alive:
+            self.next_stream = new
+        else:
+            if self.stream:
+                self.stream.stop()
+            self.stream, self.next_stream, self.shown = new, None, 0
+
+    def again(self):
+        """The same capture once more (3-minute limit, no picture...)."""
+        if self.params:
+            self.start(*self.params)
 
     def close(self):
-        if self.stream:
-            self.stream.stop()
-        self.stream = None
+        for stream in (self.stream, self.next_stream):
+            if stream:
+                stream.stop()
+        self.stream = self.next_stream = None
 
     def has_picture(self):
         return self.surface is not None
 
+    def _swap(self):
+        nxt = self.next_stream
+        if nxt is None:
+            return
+        old = self.stream
+        if nxt.latest is not None or not nxt.alive or old is None or not old.alive \
+                or nxt.lifetime() > 3:
+            if old:
+                old.stop()
+            self.stream, self.next_stream, self.shown = nxt, None, 0
+
     def update(self, box_size):
-        """Takes the newest picture from the stream. True when it changed."""
+        """Takes the newest picture from the stream and makes sure the picture
+        has the size of its place in the window. True when it changed."""
+        self._swap()
         stream = self.stream
-        if not stream:
-            return False
-        stream.target = box_size
-        latest = stream.latest
         changed = False
-        if latest and latest[0] != self.shown:
-            number, rgb, size = latest
-            self.rgb = rgb
-            self.surface = pygame.image.frombuffer(rgb, size, "RGB")
-            self.shown = number
-            changed = True
-        # The window was resized and the screen did not change since:
-        # convert the last frame again at the new size.
-        if self.surface is not None and self.surface.get_size() != box_size \
-                and stream.last_frame is not None:
-            self.rgb = to_rgb(stream.last_frame, *box_size)
-            self.surface = pygame.image.frombuffer(self.rgb, box_size, "RGB")
+        if stream:
+            stream.target = box_size
+            if self.next_stream:
+                self.next_stream.target = box_size
+            latest = stream.latest
+            if latest and latest[0] != self.shown:
+                number, rgb, size, frame = latest
+                self.frame = frame
+                self.source_size = (frame.width, frame.height)
+                self.rgb = rgb
+                self.surface = pygame.image.frombuffer(rgb, size, "RGB")
+                self.shown = number
+                changed = True
+        # A new place in the window (mode, window or full screen changed) and
+        # no new picture since: convert the last frame again, right now.
+        if self.surface is not None and self.frame is not None \
+                and self.surface.get_size() != tuple(box_size):
+            self.rgb = to_rgb(self.frame, *box_size)
+            self.surface = pygame.image.frombuffer(self.rgb, tuple(box_size), "RGB")
             changed = True
         return changed
 
@@ -1021,10 +1074,14 @@ class AudioPlayer:
 class Companion:
     """The program on the device, for sound and control."""
 
-    def __init__(self, serial, sound, control):
+    def __init__(self, serial, sound, control, screen_off=False):
         self.serial = serial
         self.sound = sound              # "console", "pc" or "both"
         self.want_control = control
+        self.screen_off = False         # the console's screen is off now
+        self.want_screen_off = screen_off
+        self.power_socket = None
+        self.power_lock = threading.Lock()
         self.proc = None
         self.port = None
         self.sockets = []
@@ -1034,22 +1091,24 @@ class Companion:
         self.alive = True
         self.notes = []                 # messages for the user
         self.copied_at = 0.0            # when the console's copy reached the PC
+        self.failed = False
         self.lock = threading.Lock()
 
     def start(self):
         """Blocking (run it in a background thread). Returns self."""
-        if self.sound == "console" and not self.want_control:
+        if self.sound == "console" and not self.want_control and not self.want_screen_off:
             return self
         jar = os.path.join(HERE, SERVER_JAR)
         if not os.path.isfile(jar):
-            self.notes.append("Sound and control need thor-mirror-server.jar next to "
-                              "the program.")
+            self.notes.append("Sound, control and screen off need thor-mirror-server.jar "
+                              "next to the program.")
             log(f"Missing {jar}")
             return self
         try:
             self._launch(jar)
         except Exception as exc:
             self.notes.append(f"Sound and control are not available: {exc}")
+            self.failed = True
             log(f"Companion: {exc}")
             self.stop()
             return self
@@ -1057,6 +1116,8 @@ class Companion:
             self._open_audio()
         if self.want_control:
             self._open_control()
+        if self.want_screen_off:
+            self.set_screen_off(True)
         return self
 
     def _launch(self, jar):
@@ -1181,6 +1242,51 @@ class Companion:
         except OSError:
             pass
 
+    # -- the console's screen ------------------------------------------------
+
+    def set_screen_off(self, off):
+        """Turns the console's screens off (the picture still comes to the PC)
+        or on again. Waits for the console's answer (1 s at most)."""
+        with self.power_lock:
+            return self._set_screen_off(off)
+
+    def _set_screen_off(self, off):
+        self.want_screen_off = off
+        if off == self.screen_off:
+            return True
+        sock = self.power_socket
+        if sock is None:
+            if not off or self.port is None:
+                return not off
+            try:
+                sock, header = self._connect("POWER")
+            except OSError as exc:
+                self.notes.append(f"Screen off: no connection ({exc})")
+                return False
+            if not header.startswith("OK"):
+                log(f"Screen off: {header}")
+                self.notes.append("Screen off is not possible on this device. "
+                                  "Details in thor_mirror.log")
+                return False
+            self.power_socket = sock
+        try:
+            sock.settimeout(1.0)
+            sock.sendall(bytes([0 if off else 2]))
+            answer = sock.recv(1)
+            sock.settimeout(None)
+        except OSError as exc:
+            log(f"Screen off: {exc}")
+            self.power_socket = None
+            return False
+        if answer != b"\x01":
+            log("Screen off: the console could not change its screens")
+            if off:
+                self.notes.append("Screen off did not work on this device.")
+            return False
+        self.screen_off = off
+        log("Console screen: " + ("off" if off else "on"))
+        return True
+
     # -- events (main thread) ------------------------------------------------
 
     def _send(self, data):
@@ -1211,6 +1317,8 @@ class Companion:
         return self.control_socket is not None
 
     def stop(self):
+        if self.screen_off:
+            self.set_screen_off(False)      # light the console up again first
         self.alive = False
         with self.lock:
             sockets, self.sockets = self.sockets, []
@@ -1256,6 +1364,57 @@ QUALITY_HINTS = {
 }
 
 
+def mix(a, b, t):
+    """Colour between a (t = 0) and b (t = 1)."""
+    t = max(0.0, min(1.0, t))
+    return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def ease(t):
+    """Smooth start and end, for 0 <= t <= 1."""
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+class Anim:
+    """Values that glide toward their target (hover, press, positions...).
+    go() returns the value for this frame; .moving tells the main loop that
+    something still moves, so it keeps drawing."""
+
+    def __init__(self):
+        self.values = {}
+        self.last = time.monotonic()
+        self.dt = 0.0
+        self.moving = False
+
+    def tick(self):
+        now = time.monotonic()
+        self.dt = min(0.1, now - self.last)
+        self.last = now
+        self.moving = False
+
+    def go(self, key, target, speed=14.0, start=None):
+        value = self.values.get(key)
+        if value is None:
+            value = target if start is None else start
+        if abs(target - value) < 0.002 * max(1.0, abs(target)):
+            value = target
+        else:
+            value += (target - value) * (1 - pow(2.718281828, -speed * self.dt))
+            self.moving = True
+        self.values[key] = value
+        return value
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def forget(self, prefix):
+        """Drops the values whose key starts with this tuple."""
+        size = len(prefix)
+        for key in [k for k in self.values if isinstance(k, tuple) and k[:size] == prefix]:
+            del self.values[key]
+
+
 class Button:
     def __init__(self, rect, text, action, selected=False, kind="normal", enabled=True):
         self.rect = pygame.Rect(rect)
@@ -1264,20 +1423,62 @@ class Button:
         self.selected = selected
         self.kind = kind            # "normal", "go" or "small"
         self.enabled = enabled
+        # The same button from one frame to the next (its text can change:
+        # "Quality: Smooth" -> "Quality: Balanced"), for its animations.
+        self.key = text.split(":")[0]
 
-    def draw(self, surface, font, mouse):
+    def draw(self, surface, font, mouse, anim=None, ripples=(), held=False):
         hover = self.enabled and self.rect.collidepoint(mouse)
-        if self.selected:
-            color, text_color = ACCENT, ACCENT_TEXT
-        elif self.kind == "go":
-            color, text_color = (GO_HOVER if hover else GO), (255, 255, 255)
+        if anim is None:
+            anim = Anim()
+        h = anim.go(("hover", self.key), 1.0 if hover else 0.0, 18)
+        sel = anim.go(("sel", self.key), 1.0 if self.selected else 0.0, 12)
+        press = anim.go(("press", self.key), 1.0 if (hover and held) else 0.0, 30)
+        if self.kind == "go":
+            color, text_color = mix(GO, GO_HOVER, h), (255, 255, 255)
         else:
-            color, text_color = (HOVER if hover else BUTTON), TEXT
+            color, text_color = mix(BUTTON, HOVER, h), TEXT
+        color = mix(color, mix(ACCENT, (248, 196, 84), h), sel)
+        text_color = mix(text_color, ACCENT_TEXT, sel)
+        color = mix(color, (0, 0, 0), press * 0.18)
         if not self.enabled:
             color, text_color = (40, 40, 48), (95, 95, 105)
-        pygame.draw.rect(surface, color, self.rect, border_radius=10)
-        label = font.render(self.text, True, text_color)
-        surface.blit(label, label.get_rect(center=self.rect.center))
+        # Pressed in: a little smaller; hovered: a soft shadow under it
+        shrink = press * 0.035
+        rect = self.rect.inflate(-int(self.rect.w * shrink), -int(self.rect.h * shrink * 1.6))
+        if h > 0.02 and self.enabled:
+            shadow = pygame.Surface((rect.w + 8, rect.h + 8), pygame.SRCALPHA)
+            pygame.draw.rect(shadow, (0, 0, 0, int(70 * h * (1 - press))),
+                             shadow.get_rect(), border_radius=14)
+            surface.blit(shadow, (rect.x - 4, rect.y - 1))
+        pygame.draw.rect(surface, color, rect, border_radius=10)
+        if sel > 0.02 or h > 0.02:
+            edge = mix(color, (255, 255, 255), 0.25)
+            pygame.draw.rect(surface, edge, rect, width=1, border_radius=10)
+        # Click ripple: a light circle that grows from where it was clicked
+        now = time.monotonic()
+        for key, pos, start in ripples:
+            if key != self.key:
+                continue
+            progress = (now - start) / 0.45
+            if not 0 <= progress < 1:
+                continue
+            layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+            radius = int(max(rect.w, rect.h) * (0.2 + 1.1 * ease(progress)))
+            pygame.draw.circle(layer, (255, 255, 255, int(70 * (1 - progress))),
+                               (pos[0] - rect.x, pos[1] - rect.y), radius)
+            mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=10)
+            layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+            surface.blit(layer, rect.topleft)
+            anim.moving = True
+        text = self.text
+        if font.size(text)[0] > rect.w - 12:
+            while len(text) > 1 and font.size(text + "...")[0] > rect.w - 12:
+                text = text[:-1]
+            text = text.rstrip() + "..."
+        label = font.render(text, True, text_color)
+        surface.blit(label, label.get_rect(center=rect.center))
 
 
 def row_of_buttons(x, y, width, height, items, gap=10):
@@ -1311,13 +1512,18 @@ class Mirror:
         self.quality = args.quality or self.settings.get("quality", "balanced")
         if self.quality not in QUALITIES:
             self.quality = "balanced"
-        self.show_fps = bool(self.settings.get("show_fps", False))
+        # The small corner indicator (link, quality, pictures per second)
+        self.show_info = bool(self.settings.get("show_info", True))
+        self.screen_off = bool(self.settings.get("screen_off", False))
         self.sound = args.sound or self.settings.get("sound", "console")
         if self.sound not in SOUND_MODES:
             self.sound = "console"
         self.control = bool(self.settings.get("control", False)) if args.control is None \
             else args.control == "on"
         self.companion = None
+        self.companion_busy = False     # a companion is starting
+        self.companion_retry = 0.0
+        self.companion_ready = None     # started in the background
         self.pressed = None             # (screen index, box) while the mouse is held
         self.copy_seen = 0.0
         # Start on the home screen, unless the screen was given on the
@@ -1326,7 +1532,16 @@ class Mirror:
         self.mode = None                # "usb" or "wifi"
         self.serial = None
         self.views = []
-        self.status = "Looking for the device..."
+        self.status = ""
+        self.stage = "connect"          # loading bar: connect, prepare, picture
+        self.stage_since = time.monotonic()
+        self.need_connect = True
+        self.plans = {}                 # (serial, choice) -> screens to record
+        sizes = self.settings.get("sizes") or {}
+        self.known_sizes = {"main": (1920, 1080), "bottom": (1240, 1080)}
+        for name, size in sizes.items():
+            if isinstance(size, list) and len(size) == 2:
+                self.known_sizes[name] = (int(size[0]), int(size[1]))
         self.quick_fails = 0
         self.next_try = 0.0
         self.fullscreen = False
@@ -1337,6 +1552,12 @@ class Mirror:
         self.started_at = 0.0
         self.toast_text = ""
         self.toast_until = 0.0
+        self.toast_since = 0.0
+        self.anim = Anim()              # hover, press, layout transitions
+        self.ripples = []               # (button key, position, time) of clicks
+        self.snap_until = 0.0           # window resized by hand: no glide
+        self.ignore_resize_until = 0.0
+        self.animating = False
         self.show_help = False
         self.dirty = True
         self.fps_count = 0
@@ -1392,22 +1613,36 @@ class Mirror:
     def save(self):
         data = dict(self.settings)
         data.update(screen=self.screen_choice, layout=self.layout,
-                    quality=self.quality, show_fps=self.show_fps,
-                    sound=self.sound, control=self.control)
+                    quality=self.quality, show_info=self.show_info,
+                    sound=self.sound, control=self.control,
+                    screen_off=self.screen_off,
+                    sizes={k: list(v) for k, v in self.known_sizes.items()})
+        data.pop("show_fps", None)
         if not self.fullscreen:
             data["window"] = list(self.window.get_size())
         self.settings = data
         save_settings(data)
 
     def toast(self, text, seconds=2.5):
+        """A short message in the corner indicator: it never covers the picture
+        for long and never blocks anything."""
+        if text != self.toast_text or time.monotonic() > self.toast_until:
+            self.toast_since = time.monotonic()
         self.toast_text = text
         self.toast_until = time.monotonic() + seconds
         self.dirty = True
+
+    def set_stage(self, stage):
+        if stage != self.stage:
+            self.stage = stage
+            self.stage_since = time.monotonic()
+            self.dirty = True
 
     # -- connection ------------------------------------------------------
 
     def _watch_usb(self):
         """Background thread: checks every 2 s whether the device is on USB."""
+        adb("start-server", timeout=15)
         while True:
             usb = find_usb(self.args.serial)
             if usb != self.usb or not self.usb_checked:
@@ -1417,16 +1652,13 @@ class Mirror:
                     self.dirty = True
             time.sleep(2)
 
-    def _companion_for(self, serial):
-        """The device program for sound and control: the running one if it
-        still fits, else a new one (started here, in the background)."""
-        current = self.companion
-        if current and current.serial == serial and current.alive \
-                and current.sound == self.sound and current.want_control == self.control:
-            return current
-        if self.sound == "console" and not self.control:
-            return None
-        return Companion(serial, self.sound, self.control).start()
+    def plan_for(self, serial, choice):
+        """The screens to record: read once per device, then remembered,
+        so the capture starts again without asking the console each time."""
+        key = (serial, choice)
+        if key not in self.plans:
+            self.plans[key] = screen_plan(serial, choice)
+        return self.plans[key]
 
     def _connect(self, choice):
         """Background thread: USB first, else Wi-Fi. Sets self.pending."""
@@ -1434,58 +1666,66 @@ class Mirror:
         try:
             usb = find_usb(args.serial)
             if usb:
+                self.set_stage("prepare")
                 prepare_usb(usb, args.ip)
                 usb = find_usb(args.serial) or usb
-                plan = screen_plan(usb, choice)
-                self.pending = (usb, "usb", plan, choice, self._companion_for(usb))
+                self.pending = (usb, "usb", self.plan_for(usb, choice), choice)
                 return
             target = connect_wifi(args.ip)
             if target:
-                plan = screen_plan(target, choice)
-                self.pending = (target, "wifi", plan, choice, self._companion_for(target))
+                self.set_stage("prepare")
+                self.pending = (target, "wifi", self.plan_for(target, choice), choice)
                 return
             self.status = ("Device not found. Plug it in by USB "
                            "(once after each restart of the device, for Wi-Fi).")
+            self.need_connect = True
             self.dirty = True
+            self.next_try = time.monotonic() + 3
+        except Exception as exc:
+            log(f"Connection: {exc}")
+            self.need_connect = True
             self.next_try = time.monotonic() + 3
         finally:
             self.connecting = False
 
     def open_pending(self):
-        """Main thread: starts the streams the connecting thread prepared."""
+        """Main thread: starts the streams the connecting thread prepared.
+        The pictures already shown stay until the new ones arrive."""
         if self.pending is None:
             return
-        serial, mode, plan, choice, companion = self.pending
+        serial, mode, plan, choice = self.pending
         self.pending = None
         if self.state != "mirror" or choice != self.screen_choice:
+            self.need_connect = True
             self.next_try = 0           # went home or switched screens meanwhile
-            if companion and companion is not self.companion:
-                companion.stop()
             return
-        if companion is not self.companion:
-            self.stop_companion()
-            self.companion = companion
-            if companion and companion.notes:
-                self.toast(companion.notes[0], 7)
+        self.need_connect = False
         if self.mode != mode or self.serial != serial:
             log(f"Mirroring over {'USB' if mode == 'usb' else 'Wi-Fi'}: {serial}")
+            if self.mode and self.mode != mode:
+                self.toast("Now over USB" if mode == "usb" else "Now over Wi-Fi")
         self.serial, self.mode = serial, mode
+        self.status = ""
         usb_rate, wifi_rate = self.rates()
         rate = usb_rate if mode == "usb" else wifi_rate
         _, scale, _, _ = QUALITIES[self.quality]
         # Two screens share the bitrate: 60 % main, 40 % bottom.
         shares = [1.0] if len(plan) == 1 else [0.6, 0.4]
         old = {view.name: view for view in self.views}
-        self.views = []
+        views = []
         for (name, record_id, native), share in zip(plan, shares):
             size = self.args.size if (self.args.size and name == "main") \
                 else encode_size(native, scale)
-            view = old.get(name) or View(name)   # keep the last picture meanwhile
-            view.stream = Stream(serial, int(rate * share), size, record_id, name)
-            self.views.append(view)
+            view = old.pop(name, None) or View(name)   # keeps the last picture
+            view.retries = 0
+            view.start(serial, int(rate * share), size, record_id)
+            views.append(view)
             log(f"  {name}: {size or 'full size'}, {rate * share / 1e6:.1f} Mbit/s")
+        for view in old.values():
+            view.close()
+        self.views = views
         self.started_at = time.monotonic()
-        self.status = "Waiting for the picture..."
+        self.set_stage("picture")
         self.dirty = True
         self.update_caption()
 
@@ -1512,43 +1752,131 @@ class Mirror:
         return any(view.stream for view in self.views)
 
     def restart(self):
-        self.close_streams()
+        """Connects again and starts new captures. The pictures stay on screen
+        and the old captures go on until the new ones have a picture."""
+        self.need_connect = True
         self.next_try = 0
 
+    def companion_wanted(self):
+        return self.sound != "console" or self.control or self.screen_off
+
+    def ensure_companion(self):
+        """Starts, changes or stops the console program (sound, control,
+        screen off) in the background: the picture never waits for it."""
+        ready = self.companion_ready
+        if ready is not None:
+            self.companion_ready = None
+            if ready.serial == self.serial and self.state == "mirror":
+                self.stop_companion()
+                self.companion = ready
+                if ready.notes:
+                    self.toast(ready.notes[0], 6)
+            else:
+                threading.Thread(target=ready.stop, daemon=True).start()
+        if self.companion_busy:
+            return
+        current = self.companion
+        if self.state != "mirror" or not self.serial or not self.companion_wanted():
+            if current:
+                self.stop_companion()
+            return
+        if current and current.serial == self.serial and current.alive \
+                and current.sound == self.sound and current.want_control == self.control:
+            if current.want_screen_off != self.screen_off and not current.failed:
+                self.companion_busy = True
+
+                def change(companion=current, off=self.screen_off):
+                    try:
+                        done = companion.set_screen_off(off)
+                        if not done and companion.notes:
+                            self.toast(companion.notes[-1], 6)
+                    finally:
+                        self.companion_busy = False
+                threading.Thread(target=change, daemon=True).start()
+            return
+        if time.monotonic() < self.companion_retry:
+            return
+        self.companion_busy = True
+        self.companion_retry = time.monotonic() + 10
+        if current:
+            self.companion = None
+            self.pressed = None
+            threading.Thread(target=current.stop, daemon=True).start()
+
+        def start(serial=self.serial, sound=self.sound, control=self.control,
+                  off=self.screen_off):
+            try:
+                self.companion_ready = Companion(serial, sound, control, off).start()
+            finally:
+                self.companion_busy = False
+                self.dirty = True
+        threading.Thread(target=start, daemon=True).start()
+
     def watch_connection(self):
-        """Switches to USB as soon as it is plugged in, to Wi-Fi when unplugged."""
-        if not self.streaming():
+        """Switches to USB as soon as it is plugged in, to Wi-Fi when unplugged.
+        The last picture stays on screen during the switch."""
+        if not self.streaming() or self.need_connect or self.connecting:
             return
         if self.mode == "wifi" and self.usb:
             log("USB plugged in: switching to USB.")
-            self.toast("USB: switching for the best picture")
+            self.toast("USB plugged in: switching for the best picture")
             self.restart()
         elif self.mode == "usb" and not self.usb:
             log("USB unplugged: switching to Wi-Fi.")
-            self.toast("USB unplugged: switching to Wi-Fi")
+            self.toast("USB unplugged: switching to Wi-Fi...", 6)
             self.restart()
 
     def keep_streaming(self):
-        """Restarts the streams when one ends; waits a bit after quick failures."""
-        if self.streaming():
-            ended = [v for v in self.views if v.stream and not v.stream.alive]
-            if not ended:
-                return
-            lived = time.monotonic() - self.started_at
-            errors = [e for v in ended for e in v.stream.errors]
-            self.close_streams()
-            if lived < 3:
+        """Keeps the pictures coming: starts the next recording just before
+        Android's 3-minute limit, starts a capture again when no picture
+        comes, and connects again after failures (waiting a bit longer
+        after each quick failure)."""
+        now = time.monotonic()
+        busy = self.connecting or self.pending is not None
+        if self.views and not self.need_connect:
+            failed = []
+            for view in self.views:
+                stream = view.stream
+                if stream is None:
+                    if not busy:
+                        self.need_connect = True     # a screen that just appeared
+                    continue
+                if stream.alive:
+                    if stream.lifetime() > 3:
+                        self.quick_fails = 0
+                    if view.next_stream is None and stream.lifetime() > TIME_LIMIT - HANDOVER:
+                        view.again()                     # seamless restart
+                    elif stream.first_frame_at is None and view.next_stream is None \
+                            and stream.lifetime() > FIRST_PICTURE_WAIT \
+                            and not view.has_picture() and view.retries < 3:
+                        view.retries += 1
+                        log(f"No picture from the {view.name} screen yet: "
+                            f"starting the capture again ({view.retries})")
+                        view.again()
+                    continue
+                if view.next_stream is not None:
+                    continue                             # update() swaps them
+                if stream.lifetime() >= 3:
+                    view.again()                         # ended normally
+                else:
+                    failed.append(view)
+            if failed:
+                errors = [e for v in failed for e in v.stream.errors]
                 self.quick_fails += 1
                 if errors:
                     self.status = f"The device said: {errors[-1]}"
                     log(self.status)
-                self.next_try = time.monotonic() + min(2 * self.quick_fails, 10)
-            else:
-                self.quick_fails = 0   # normal end (time limit): restart now
-                self.next_try = 0
-        if not self.connecting and self.pending is None \
-                and time.monotonic() >= self.next_try:
+                self.need_connect = True
+                self.next_try = now + (0 if self.quick_fails <= 1
+                                       else min(2 * self.quick_fails, 10))
+        elif not self.views and not busy:
+            self.need_connect = True
+        if self.need_connect and not self.connecting and self.pending is None \
+                and now >= self.next_try:
+            self.need_connect = False
             self.connecting = True
+            if not any(v.has_picture() for v in self.views) and self.stage == "picture":
+                self.set_stage("connect")
             threading.Thread(target=self._connect, args=(self.screen_choice,),
                              daemon=True).start()
 
@@ -1557,13 +1885,18 @@ class Mirror:
     def start_mirror(self):
         self.state = "mirror"
         self.views = []
+        self.anim.forget(("box",))
         self.quick_fails = 0
         self.next_try = 0
-        self.status = "Connecting..."
+        self.need_connect = True
+        self.status = ""
+        self.stage = None
+        self.set_stage("connect")
+        self.anim.set("loading", 0.0)
         self.last_motion = time.monotonic()
         self.save()
         self.update_caption()
-        self.toast("Move the mouse for the buttons. Esc: back to the menu.", 3.5)
+        self.toast("Move the mouse for the buttons. Esc: back to the menu.", 4)
 
     def go_home(self):
         self.close_streams()
@@ -1571,6 +1904,8 @@ class Mirror:
         self.stop_pad()
         self.views = []
         self.mode = None
+        self.serial = None
+        self.pending = None
         self.state = "home"
         if self.fullscreen:
             self.toggle_fullscreen()
@@ -1734,7 +2069,7 @@ class Mirror:
 
         # Content height, to center it vertically
         both = self.screen_choice == "both"
-        content_h = 700 + (60 if both else 0) + 26 * len(self.info_lines) + (30 if self.busy else 0)
+        content_h = 800 + (60 if both else 0) + 26 * len(self.info_lines) + (30 if self.busy else 0)
         y = max(16, (win_h - content_h) // 2)
 
         title = self.title_font.render(APP, True, TEXT)
@@ -1793,11 +2128,10 @@ class Mirror:
             ("On", lambda: self.set_control(True), self.control),
         ], gap=8)
         y += 52
-        if (self.sound != "console" or self.control) \
-                and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
+        if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
             missing = self.small.render(
-                "thor-mirror-server.jar is missing: sound on the PC and control "
-                "will not work." + ("" if FROZEN else " Click 'Build console part'."),
+                "thor-mirror-server.jar is missing: sound on the PC, control and "
+                "screen off will not work." + ("" if FROZEN else " Click 'Build console part'."),
                 True, WARN)
             self.window.blit(missing, (x, y + 22))
         sound_hint = {"console": "Sound stays on the console.",
@@ -1807,7 +2141,25 @@ class Mirror:
                         if self.control else "The PC only shows the picture.")
         self.window.blit(self.small.render(sound_hint, True, MUTED), (x, y))
         self.window.blit(self.small.render(control_hint, True, MUTED), (x + half + 20, y))
-        y += 50
+        y += 44
+        if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
+            y += 24                         # room for the warning above
+
+        self.window.blit(self.font.render("Console screen while mirroring", True, MUTED), (x, y))
+        y += 32
+        buttons += row_of_buttons(x, y, half, 44, [
+            ("Stays on", lambda: self.set_screen_off(False), not self.screen_off),
+            ("Turned off", lambda: self.set_screen_off(True), self.screen_off),
+        ], gap=8)
+        off_hint = ("Off while mirroring: less heat, longer battery. It lights up "
+                    "again at the end." if self.screen_off
+                    else "The console's screen stays on while mirroring.")
+        hint_lines = [off_hint] if self.small.size(off_hint)[0] <= half else \
+            [off_hint[:off_hint.index(":") + 1], off_hint[off_hint.index(":") + 2:]]
+        for index, line in enumerate(hint_lines):
+            self.window.blit(self.small.render(line, True, MUTED),
+                             (x + half + 20, y + 2 + index * 21 + (11 if len(hint_lines) == 1 else 0)))
+        y += 62
 
         start = Button((x, y, width, 64), "Start", self.start_mirror, kind="go",
                        enabled=not self.busy)
@@ -1833,8 +2185,10 @@ class Mirror:
             self.window.blit(self.small.render(line, True, TEXT), (x, y))
             y += 26
 
+        held = pygame.mouse.get_pressed()[0]
         for button in buttons:
-            button.draw(self.window, self.small if button.rect.height < 44 else self.font, mouse)
+            button.draw(self.window, self.small if button.rect.height < 44 else self.font,
+                        mouse, self.anim, self.ripples, held)
         self.buttons = buttons
 
     def set_sound(self, sound):
@@ -1846,8 +2200,7 @@ class Mirror:
         self.dirty = True
         if self.state == "mirror":
             self.toast(f"Sound: {SOUND_NAMES[sound]}")
-            self.stop_companion()
-            self.restart()
+            self.companion_retry = 0        # the console program changes now
 
     def next_sound(self):
         self.set_sound(SOUND_MODES[(SOUND_MODES.index(self.sound) + 1) % len(SOUND_MODES)])
@@ -1861,8 +2214,23 @@ class Mirror:
         if self.state == "mirror":
             self.toast("Control from the PC: on (F11 full screen, Esc menu)" if on
                        else "Control from the PC: off")
-            self.stop_companion()
-            self.restart()
+            self.companion_retry = 0
+
+    def set_screen_off(self, off):
+        """Turns the console's screen off while mirroring (less heat, longer
+        battery). It lights up again when mirroring ends or with this off."""
+        if off == self.screen_off:
+            return
+        self.screen_off = off
+        self.save()
+        self.dirty = True
+        if self.state == "mirror":
+            self.companion_retry = 0
+            self.toast("Console screen: off while mirroring" if off
+                       else "Console screen: on")
+
+    def toggle_screen_off(self):
+        self.set_screen_off(not self.screen_off)
 
     def choose_quality(self, quality):
         self.quality = quality
@@ -1875,20 +2243,21 @@ class Mirror:
 
     # -- picture ---------------------------------------------------------
 
-    def boxes(self):
-        """Where each screen goes in the window (from the decoded sizes)."""
-        win_w, win_h = self.window.get_size()
+    def view_sizes(self):
+        """Size of each screen's picture: the real one once a picture came,
+        else the last one seen (also from earlier sessions)."""
         sizes = []
         for view in self.views:
-            src = view.stream.source_size if view.stream else None
-            if src is None and view.surface is not None:
-                src = view.surface.get_size()
-            if src is None:
-                return None
-            sizes.append(src)
-        if not sizes:
+            size = view.source_size or self.known_sizes.get(view.name) or (1920, 1080)
+            sizes.append(size)
+        return sizes
+
+    def boxes(self):
+        """Where each screen goes in the window: [(w, h, x, y)]."""
+        if not self.views:
             return None
-        return layout_boxes(sizes, win_w, win_h, self.layout)
+        win_w, win_h = self.window.get_size()
+        return layout_boxes(self.view_sizes(), win_w, win_h, self.layout)
 
     def update_pictures(self):
         boxes = self.boxes()
@@ -1899,8 +2268,12 @@ class Mirror:
                 self.dirty = True
                 if view is self.views[0]:
                     self.fps_count += 1
+                if view.source_size and self.known_sizes.get(view.name) != view.source_size:
+                    self.known_sizes[view.name] = view.source_size
+                if self.stage != "ready":
+                    self.set_stage("ready")
 
-    def toolbar_buttons(self):
+    def toolbar_buttons(self, offset=0):
         """Buttons at the top of the picture while mirroring."""
         win_w = self.window.get_width()
         items = [("Menu", self.go_home, False),
@@ -1915,62 +2288,233 @@ class Mirror:
         items += [(f"Sound: {SOUND_NAMES[self.sound]}", self.next_sound, False),
                   ("Control: on" if self.control else "Control: off",
                    lambda: self.set_control(not self.control), self.control),
+                  ("Console screen off", self.toggle_screen_off, self.screen_off),
                   ("Exit full screen" if self.fullscreen else "Full screen",
                    self.toggle_fullscreen, False),
-                  ("FPS", self.toggle_fps, self.show_fps)]
-        width = min(win_w - 20, 175 * len(items))
-        return row_of_buttons((win_w - width) // 2, 10, width, 38, items, gap=8)
+                  ("Info", self.toggle_info, self.show_info)]
+        width = min(win_w - 20, 165 * len(items))
+        return row_of_buttons((win_w - width) // 2, 10 + offset, width, 38, items, gap=8)
+
+    def shown_boxes(self, targets):
+        """The boxes as drawn this frame: they glide to their new place when
+        the mode, the layout or full screen changes, instead of jumping."""
+        snap = time.monotonic() < self.snap_until
+        shown = []
+        for view, (w, h, x, y) in zip(self.views, targets):
+            key = ("box", view.name)
+            if self.anim.values.get(key + ("w",)) is None:
+                # a screen that appears: grows a little from its centre
+                start = (x + w * 0.04, y + h * 0.04, w * 0.92, h * 0.92)
+                self.anim.set(key + ("a",), 0.0)
+            else:
+                start = (None,) * 4
+            values = []
+            for part, target, first in zip("xywh", (x, y, w, h), start):
+                if snap:
+                    self.anim.set(key + (part,), float(target))
+                values.append(self.anim.go(key + (part,), float(target), 16, first))
+            alpha = self.anim.go(key + ("a",), 1.0, 12)
+            shown.append((values, alpha))
+        return shown
 
     def draw_mirror(self, mouse):
         win_w, win_h = self.window.get_size()
         self.window.fill((0, 0, 0))
-        boxes = self.boxes()
-        thor = self.layout == "thor" and len(self.views) == 2
-        if boxes and all(v.has_picture() for v in self.views):
-            if thor:
-                self.draw_thor_body()
-            elif len(boxes) == 2:
-                left = min(b[2] for b in boxes)
-                top = min(b[3] for b in boxes)
-                right = max(b[2] + b[0] for b in boxes)
-                bottom = max(b[3] + b[1] for b in boxes)
-                pad = max(4, (right - left) // 60)
-                body = pygame.Rect(left - pad, top - pad, right - left + 2 * pad,
-                                   bottom - top + 2 * pad)
-                pygame.draw.rect(self.window, (34, 34, 40), body, border_radius=pad * 2)
-            for view, (w, h, x, y) in zip(self.views, boxes):
-                surface = view.surface
-                if surface.get_size() != (w, h):
-                    surface = pygame.transform.scale(surface, (w, h))
-                self.window.blit(surface, (x, y))
-            if thor:
-                self.draw_thor_controls()
+        if not any(v.has_picture() for v in self.views):
+            self.draw_loading(win_w, win_h)
         else:
-            self.text_center(self.status, win_h // 2, self.font, (230, 230, 230))
-            self.text_center("Esc: back to the menu", win_h // 2 + 40, self.small, MUTED)
-
-        if self.show_fps:
-            link = {"usb": "USB", "wifi": "Wi-Fi"}.get(self.mode, "-")
-            self.label(f"{self.fps_value:4.0f} fps  |  {link}  |  "
-                       f"{QUALITIES[self.quality][0]}", 8, win_h - 34)
+            self.draw_screens()
+        self.draw_indicator(win_w, win_h)
         self.buttons = []
-        if self.toolbar_shown:
+        level = self.anim.go("toolbar", 1.0 if self.toolbar_shown else 0.0, 16)
+        if level > 0.01:
+            offset = int(-58 * (1 - ease(level)))
             bar = pygame.Surface((win_w, 58), pygame.SRCALPHA)
-            bar.fill((0, 0, 0, 150))
-            self.window.blit(bar, (0, 0))
-            self.buttons = self.toolbar_buttons()
-            for button in self.buttons:
-                button.draw(self.window, self.small, mouse)
+            bar.fill((0, 0, 0, int(150 * level)))
+            self.window.blit(bar, (0, offset))
+            buttons = self.toolbar_buttons(offset)
+            held = pygame.mouse.get_pressed()[0]
+            for button in buttons:
+                button.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+            if self.toolbar_shown:
+                self.buttons = buttons
+
+    def draw_screens(self):
+        targets = self.boxes()
+        shown = self.shown_boxes(targets)
+        two = len(self.views) == 2
+        thor_level = self.anim.go("thor", 1.0 if (two and self.layout == "thor") else 0.0, 12)
+        frame_level = self.anim.go("frame", 1.0 if (two and self.layout != "thor") else 0.0, 12)
+        if two and thor_level > 0.01:
+            self.faded(self.draw_thor_body, thor_level)
+        if two and frame_level > 0.01:
+            rects = [values for values, _ in shown]
+            left = min(r[0] for r in rects)
+            top = min(r[1] for r in rects)
+            right = max(r[0] + r[2] for r in rects)
+            bottom = max(r[1] + r[3] for r in rects)
+            pad = max(4, int(right - left) // 60)
+            body = pygame.Rect(int(left - pad), int(top - pad), int(right - left + 2 * pad),
+                               int(bottom - top + 2 * pad))
+            layer = pygame.Surface(body.size, pygame.SRCALPHA)
+            pygame.draw.rect(layer, (34, 34, 40, int(255 * frame_level)), layer.get_rect(),
+                             border_radius=pad * 2)
+            self.window.blit(layer, body.topleft)
+        now = time.monotonic()
+        for view, ((x, y, w, h), alpha) in zip(self.views, shown):
+            rect = pygame.Rect(int(round(x)), int(round(y)),
+                               max(2, int(round(w))), max(2, int(round(h))))
+            surface = view.surface
+            if surface is None:
+                # this screen's first picture is on its way
+                layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+                pulse = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 240).x
+                layer.fill((30, 30, 37, int(255 * alpha)))
+                bar_w = max(40, rect.w // 4)
+                bx = int((rect.w - bar_w) * (0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 160).x))
+                pygame.draw.rect(layer, (*ACCENT, int(160 * alpha * (0.6 + 0.4 * pulse))),
+                                 (bx, rect.h // 2 - 2, bar_w, 4), border_radius=2)
+                self.window.blit(layer, rect.topleft)
+                self.anim.moving = True
+                continue
+            if surface.get_size() != rect.size:
+                surface = pygame.transform.scale(surface, rect.size)
+            if alpha < 0.99:
+                surface = surface.copy()
+                surface.set_alpha(int(255 * alpha))
+            self.window.blit(surface, rect.topleft)
+        if two and thor_level > 0.01:
+            self.faded(self.draw_thor_controls, thor_level)
+
+    def faded(self, paint, level):
+        """Runs a drawing function, see-through while it fades in or out."""
+        if level >= 0.99:
+            paint()
+            return
+        real = self.window
+        layer = pygame.Surface(real.get_size(), pygame.SRCALPHA)
+        self.window = layer
+        try:
+            paint()
+        finally:
+            self.window = real
+        layer.set_alpha(int(255 * level))
+        real.blit(layer, (0, 0))
+
+    LOADING_STEPS = (("connect", "Connecting"), ("prepare", "Preparing the console"),
+                     ("picture", "First picture"))
+
+    def draw_loading(self, win_w, win_h):
+        """Start: a loading bar with the steps, instead of a plain message."""
+        now = time.monotonic()
+        order = [s for s, _ in self.LOADING_STEPS]
+        index = order.index(self.stage) if self.stage in order else len(order) - 1
+        spans = {"connect": (0.04, 0.30), "prepare": (0.34, 0.62), "picture": (0.66, 0.96)}
+        low, high = spans.get(self.stage, (0.96, 1.0))
+        waited = now - self.stage_since
+        target = low + (high - low) * (1 - pow(2.718281828, -waited / 2.5))
+        progress = self.anim.go("loading", target, 6)
+        self.anim.moving = True                      # the bar's shine moves
+
+        width = min(460, win_w - 60)
+        x = (win_w - width) // 2
+        y = win_h // 2 - 50
+        title = {"connect": "Connecting to the console...",
+                 "prepare": "Preparing the console...",
+                 "picture": "Waiting for the first picture..."}.get(self.stage, "Starting...")
+        self.text_center(title, y - 34, self.font, TEXT)
+        pygame.draw.rect(self.window, (40, 40, 50), (x, y, width, 10), border_radius=5)
+        fill = max(10, int(width * progress))
+        pygame.draw.rect(self.window, ACCENT, (x, y, fill, 10), border_radius=5)
+        # a light that runs along the filled part
+        shine_x = x + int((now * 0.8 % 1.0) * (fill + 60)) - 30
+        shine = pygame.Surface((60, 10), pygame.SRCALPHA)
+        for i in range(60):
+            a = int(90 * (1 - abs(i - 30) / 30))
+            pygame.draw.line(shine, (255, 255, 255, a), (i, 0), (i, 9))
+        clip = self.window.get_clip()
+        self.window.set_clip(pygame.Rect(x, y, fill, 10))
+        self.window.blit(shine, (shine_x, y))
+        self.window.set_clip(clip)
+
+        step_w = width // len(self.LOADING_STEPS)
+        for i, (_, text) in enumerate(self.LOADING_STEPS):
+            cx = x + step_w * i + step_w // 2
+            cy = y + 34
+            if i < index:
+                color, radius = (110, 205, 130), 6
+            elif i == index:
+                pulse = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 300).x
+                color, radius = mix(ACCENT, (255, 230, 170), pulse * 0.5), 6 + int(pulse * 2)
+            else:
+                color, radius = (70, 70, 84), 5
+            pygame.draw.circle(self.window, color, (cx, cy), radius)
+            label = self.small.render(text, True, TEXT if i <= index else MUTED)
+            self.window.blit(label, label.get_rect(center=(cx, cy + 24)))
+        link = {"usb": "over USB", "wifi": "over Wi-Fi"}.get(self.mode)
+        if self.status:
+            self.text_center(self.status, y + 104, self.small, WARN)
+        elif link:
+            self.text_center(link, y + 104, self.small, MUTED)
+        self.text_center("Esc: back to the menu", y + 134, self.small, MUTED)
+
+    def draw_indicator(self, win_w, win_h):
+        """Small pill in the corner: link, quality and pictures per second,
+        and short messages. Bright when the mouse moves, faint otherwise."""
+        now = time.monotonic()
+        lines = []
+        if self.toast_text and now < self.toast_until + 0.4:
+            fade_in = min(1.0, (now - self.toast_since) / 0.2)
+            fade_out = min(1.0, max(0.0, (self.toast_until + 0.4 - now) / 0.4))
+            lines.append((self.toast_text, TEXT, min(fade_in, fade_out), None))
+        if self.show_info and self.state == "mirror":
+            switching = self.need_connect or self.connecting or self.pending is not None
+            if switching and self.views and any(v.has_picture() for v in self.views):
+                dot, link = ACCENT, "Connecting..."
+            elif self.mode == "usb":
+                dot, link = (110, 205, 130), "USB"
+            elif self.mode == "wifi":
+                dot, link = (90, 170, 240), "Wi-Fi"
+            else:
+                dot, link = (120, 120, 135), "..."
+            parts = [link, QUALITIES[self.quality][0]]
+            if self.mode and not switching:
+                parts.append(f"{self.fps_value:.0f} fps")
+            if self.screen_off:
+                parts.append("console screen off")
+            bright = 1.0 if (self.toolbar_shown or now - self.last_motion < 2.5) else 0.55
+            level = self.anim.go("info", bright, 8)
+            lines.append(("   ".join(parts), (225, 225, 232), level, dot))
+        y = win_h - 12
+        for text, color, level, dot in reversed(lines):
+            if level <= 0.01:
+                continue
+            surf = self.small.render(text, True, color)
+            extra = 18 if dot else 0
+            w, h = surf.get_width() + 20 + extra, surf.get_height() + 8
+            y -= h
+            pill = pygame.Surface((w, h), pygame.SRCALPHA)
+            pygame.draw.rect(pill, (10, 10, 14, int(185 * level)), pill.get_rect(),
+                             border_radius=h // 2)
+            if dot:
+                pygame.draw.circle(pill, (*dot, int(255 * level)), (14, h // 2), 5)
+            surf.set_alpha(int(255 * level))
+            pill.blit(surf, (10 + extra, 4))
+            self.window.blit(pill, (12, y))
+            y -= 6
+        if self.toast_text and now < self.toast_until + 0.4:
+            self.anim.moving = True
 
     def draw(self):
         now = time.monotonic()
+        self.anim.tick()
         if now - self.fps_since >= 1.0:
             self.fps_value = self.fps_count / (now - self.fps_since)
             self.fps_count = 0
             self.fps_since = now
-            if self.show_fps and self.state == "mirror":
+            if self.show_info and self.state == "mirror":
                 self.dirty = True
-        if self.toast_text and now > self.toast_until:
+        if self.toast_text and now > self.toast_until + 0.4:
             self.toast_text = ""
             self.dirty = True
         toolbar = self.state == "mirror" and (now - self.last_motion < 2.5)
@@ -1981,22 +2525,26 @@ class Mirror:
         if self.state == "mirror" and self.pad and now - self.last_anim >= 1 / 60 \
                 and self.pad_animating():
             self.dirty = True
+        if self.animating:
+            self.dirty = True
         if not self.dirty:
             return
         self.dirty = False
         self.last_anim = now
+        self.ripples = [r for r in self.ripples if now - r[2] < 0.45]
 
         mouse = pygame.mouse.get_pos()
         win_w, win_h = self.window.get_size()
         if self.state == "home":
             self.draw_home(mouse)
+            if self.toast_text:
+                self.draw_indicator(win_w, win_h)
         else:
             self.draw_mirror(mouse)
-        if self.toast_text:
-            self.text_box(self.toast_text, win_w // 2, win_h - 60)
         if self.show_help:
             self.draw_help(win_w, win_h)
         pygame.display.flip()
+        self.animating = self.anim.moving or bool(self.ripples)
 
     def text_center(self, text, y, font, color):
         win_w = self.window.get_width()
@@ -2037,7 +2585,8 @@ class Mirror:
             "Q  or  1 2 3 4     quality: Smooth / Balanced / Quality / Max  (control off)",
             "B                  main screen / bottom screen / both",
             "L                  both screens: stacked / side by side / Thor view",
-            "F                  frame counter",
+            "F                  corner info: link, quality, pictures per second",
+            "O                  console screen off / on while mirroring  (control off)",
             "T                  Thor view: set up the small buttons  (control off)",
             "F11 or double click     full screen",
             "Esc                back to the menu",
@@ -2217,13 +2766,8 @@ class Mirror:
         return font
 
     def thor_sizes(self):
-        sizes = []
-        for view in self.views:
-            src = view.stream.source_size if view.stream else None
-            if src is None and view.surface is not None:
-                src = view.surface.get_size()
-            sizes.append(src)
-        return sizes if len(sizes) == 2 and all(sizes) else None
+        sizes = self.view_sizes()
+        return sizes if len(sizes) == 2 else None
 
     def draw_thor_body(self):
         """The console's shell: two halves and the hinge."""
@@ -2388,6 +2932,8 @@ class Mirror:
     # -- actions ---------------------------------------------------------
 
     def toggle_fullscreen(self):
+        # the pictures glide to their new place (see shown_boxes)
+        self.ignore_resize_until = time.monotonic() + 0.6
         self.fullscreen = not self.fullscreen
         if self.fullscreen:
             self.window_size = self.window.get_size()
@@ -2397,8 +2943,8 @@ class Mirror:
             pygame.mouse.set_visible(True)
         self.dirty = True
 
-    def toggle_fps(self):
-        self.show_fps = not self.show_fps
+    def toggle_info(self):
+        self.show_info = not self.show_info
         self.dirty = True
         self.save()
 
@@ -2421,11 +2967,19 @@ class Mirror:
         """main -> bottom -> both -> main."""
         current = self.screen_choice if self.screen_choice in SCREEN_MODES else "main"
         self.screen_choice = SCREEN_MODES[(SCREEN_MODES.index(current) + 1) % len(SCREEN_MODES)]
-        log(f"Showing the {SCREEN_NAMES[self.screen_choice]}.")
-        self.toast(f"Showing the {SCREEN_NAMES[self.screen_choice]}")
-        self.close_streams()
-        self.views = []
-        self.next_try = 0
+        log(f"Showing: {SCREEN_NAMES[self.screen_choice]}.")
+        self.toast(f"Showing: {SCREEN_NAMES[self.screen_choice]}")
+        # The screens that stay keep their picture (and their capture, until
+        # the new one has a picture); a screen that appears gets its place
+        # at once, with a placeholder until its first picture.
+        names = {"main": ["main"], "bottom": ["bottom"],
+                 "both": ["main", "bottom"]}[self.screen_choice]
+        old = {view.name: view for view in self.views}
+        self.views = [old.pop(name, None) or View(name) for name in names]
+        for view in old.values():
+            view.close()
+            self.anim.forget(("box", view.name))
+        self.restart()
         self.save()
         self.update_caption()
 
@@ -2502,6 +3056,7 @@ class Mirror:
             return
         for button in self.buttons:
             if button.enabled and button.rect.collidepoint(pos):
+                self.ripples.append((button.key, pos, time.monotonic()))
                 button.action()
                 self.dirty = True
                 return
@@ -2516,21 +3071,27 @@ class Mirror:
             if event.type == pygame.QUIT:
                 return False
             if event.type in (pygame.VIDEORESIZE, pygame.WINDOWRESIZED,
-                              pygame.WINDOWSIZECHANGED, pygame.WINDOWEXPOSED,
-                              pygame.WINDOWRESTORED, pygame.WINDOWMAXIMIZED):
+                              pygame.WINDOWSIZECHANGED):
+                # resized by hand: the pictures follow the window at once
+                if time.monotonic() > self.ignore_resize_until:
+                    self.snap_until = time.monotonic() + 0.25
+                self.dirty = True
+            elif event.type in (pygame.WINDOWEXPOSED, pygame.WINDOWRESTORED,
+                                pygame.WINDOWMAXIMIZED):
                 self.dirty = True
             elif event.type == pygame.MOUSEMOTION:
                 if self.state == "mirror":
                     self.last_motion = time.monotonic()
                     self.mouse_move(event)
-                    if self.toolbar_shown:
-                        self.dirty = True   # button hover
+                    self.dirty = True       # button hover, corner info
                 else:
                     self.dirty = True
             elif event.type == pygame.MOUSEBUTTONDOWN:
                 self.mouse_down(event)
+                self.dirty = True           # button pressed in
             elif event.type == pygame.MOUSEBUTTONUP:
                 self.mouse_up(event)
+                self.dirty = True
             elif event.type == pygame.KEYDOWN and self.teach:
                 if event.key == pygame.K_ESCAPE:
                     self.cancel_teach()
@@ -2613,9 +3174,11 @@ class Mirror:
                      pygame.K_KP4: 3}[key]
             self.set_quality(QUALITY_ORDER[digit])
         elif key == pygame.K_f:
-            self.toggle_fps()
+            self.toggle_info()
         elif key == pygame.K_t:
             self.start_teach()
+        elif key == pygame.K_o:
+            self.toggle_screen_off()
         return True
 
     # -- main loop -------------------------------------------------------
@@ -2632,12 +3195,13 @@ class Mirror:
                     self.keep_streaming()
                     self.open_pending()
                     self.update_pictures()
+                self.ensure_companion()
                 self.ensure_pad()
                 self.teach_tick()
                 self.draw()
                 # About 250 turns a second while mirroring: new pictures are
                 # shown within 4 ms, without keeping a CPU core busy.
-                clock.tick(250 if self.streaming() else 30)
+                clock.tick(250 if self.streaming() else (60 if self.animating else 30))
         finally:
             self.save()
             self.close_streams()
