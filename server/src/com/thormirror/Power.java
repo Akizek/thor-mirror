@@ -11,29 +11,36 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Turns the console's screens off while mirroring, and on again.
+ * The console's screens while mirroring: dark, off, or on again.
  *
- * Only the panels are turned off: Android keeps running as if they were on,
- * so the picture still goes to the PC, apps keep running and touches from
- * the PC still work. Same idea as scrcpy's "turn screen off" (Apache 2.0),
- * written here with Android's hidden SurfaceControl API.
+ *  - DARK: every screen's backlight at its lowest. The panels stay powered,
+ *    so the console's own buttons and touch keep working. On the AYN Thor,
+ *    the drivers of the buttons and of the touch screens go to sleep with
+ *    the panels: that is why DARK is the mode to use while playing on it.
+ *  - OFF: the panels are turned off (Android's hidden SurfaceControl API,
+ *    same idea as scrcpy's "turn screen off", Apache 2.0). Android keeps
+ *    running as if they were on: the picture still goes to the PC, and the
+ *    PC can still control the console.
+ *  - NORMAL: back to how it was.
  *
  * Request "POWER", then one byte per change:
- *   0 -> screens off, 2 -> screens on (normal)
+ *   0 -> off, 1 -> dark, 2 -> normal
  * Answer per change: 1 = done, 0 = failed.
  * When the PC closes the connection (end of mirroring, or the PC program
- * stops), the screens are turned on again.
+ * stops), the screens are back to normal.
  */
 final class Power {
 
     static final int MODE_OFF = 0;
+    static final int MODE_DARK = 1;
     static final int MODE_NORMAL = 2;
 
-    /** Left on the console while its screens are off, in case this program
-     *  is killed: the next start turns them on again. */
+    /** Left on the console while the screens are changed, in case this
+     *  program is killed: the next start puts them back to normal. */
     private static final File MARKER = new File("/data/local/tmp/thor-mirror-screen-off");
 
-    private static volatile boolean off = false;
+    private static volatile int mode = MODE_NORMAL;
+    private static Thread keeper;
 
     private Power() {
     }
@@ -43,21 +50,18 @@ final class Power {
         try {
             tokens = displayTokens();
         } catch (Throwable t) {
-            Server.writeLine(out, "ERR screen off is not possible: " + Server.describe(t));
-            return;
-        }
-        if (tokens.isEmpty()) {
-            Server.writeLine(out, "ERR screen off is not possible: no screen found");
-            return;
+            tokens = new ArrayList<>();
+            System.out.println("INFO screen power not available: " + Server.describe(t));
         }
         Server.writeLine(out, "OK " + tokens.size());
         try {
             while (true) {
-                int mode = in.read();
-                if (mode < 0) {
+                int wanted = in.read();
+                if (wanted < 0) {
                     break;                            // the PC closed the connection
                 }
-                boolean done = set(mode == MODE_OFF ? MODE_OFF : MODE_NORMAL);
+                boolean done = set(wanted == MODE_OFF ? MODE_OFF
+                        : wanted == MODE_DARK ? MODE_DARK : MODE_NORMAL);
                 out.write(done ? 1 : 0);
                 out.flush();
             }
@@ -66,74 +70,199 @@ final class Power {
         }
     }
 
-    /** Turns the screens on again if this program turned them off. */
+    /** Back to normal if this program changed the screens. */
     static void restore() {
-        if (off) {
+        if (mode != MODE_NORMAL) {
             set(MODE_NORMAL);
         }
     }
 
-    /** At start: an earlier run was killed with the screens off. */
+    /** At start: an earlier run was killed with the screens changed. */
     static void restoreAfterCrash() {
         if (MARKER.exists()) {
-            System.out.println("INFO turning the screens on again (left off by an earlier run)");
-            set(MODE_NORMAL);
+            System.out.println("INFO screens back to normal (left changed by an earlier run)");
+            mode = MODE_OFF;                          // undo both, whatever it was
+            setPower(MODE_NORMAL);
+            setDark(false);
+            mode = MODE_NORMAL;
+            MARKER.delete();
         }
     }
 
-    static synchronized boolean set(int mode) {
+    static synchronized boolean set(int wanted) {
+        boolean done;
+        if (wanted == MODE_NORMAL) {
+            boolean a = mode != MODE_OFF || setPower(MODE_NORMAL);
+            boolean b = mode != MODE_DARK || setDark(false);
+            done = a && b;
+        } else if (wanted == MODE_DARK) {
+            if (mode == MODE_OFF) {
+                setPower(MODE_NORMAL);
+            }
+            done = setDark(true);
+        } else {
+            if (mode == MODE_DARK) {
+                setDark(false);
+            }
+            done = setPower(MODE_OFF);
+        }
+        if (done) {
+            mode = wanted;
+            try {
+                if (wanted == MODE_NORMAL) {
+                    MARKER.delete();
+                } else {
+                    MARKER.createNewFile();
+                }
+            } catch (IOException | SecurityException ignored) {
+                // only a safety net
+            }
+            System.out.println("INFO screens: "
+                    + (wanted == MODE_OFF ? "off" : wanted == MODE_DARK ? "dark" : "normal"));
+            keepApplied();
+        }
+        return done;
+    }
+
+    /** Some firmwares turn a screen back on by themselves (seen with the
+     *  bottom screen of the AYN Thor): the mode is applied again every 2 s. */
+    private static synchronized void keepApplied() {
+        if (keeper != null || mode == MODE_NORMAL) {
+            return;
+        }
+        keeper = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(2000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    synchronized (Power.class) {
+                        if (mode == MODE_NORMAL) {
+                            keeper = null;
+                            return;
+                        }
+                        if (mode == MODE_OFF) {
+                            setPowerQuiet(MODE_OFF);
+                        } else {
+                            setDarkQuiet();
+                        }
+                    }
+                }
+            }
+        });
+        keeper.setDaemon(true);
+        keeper.start();
+    }
+
+    // -- panels off / on --------------------------------------------------
+
+    private static boolean setPower(int powerMode) {
         boolean done = false;
+        try {
+            Method setMode = Class.forName("android.view.SurfaceControl")
+                    .getMethod("setDisplayPowerMode", IBinder.class, int.class);
+            List<IBinder> tokens = displayTokens();
+            int index = 0;
+            for (IBinder token : tokens) {
+                try {
+                    setMode.invoke(null, token, powerMode);
+                    done = true;
+                    System.out.println("INFO screen " + index + " power " + powerMode + ": ok");
+                } catch (Throwable t) {
+                    System.out.println("INFO screen " + index + " power: " + Server.describe(t));
+                }
+                index++;
+            }
+        } catch (Throwable t) {
+            System.out.println("INFO screen power: " + Server.describe(t));
+        }
+        return done;
+    }
+
+    private static void setPowerQuiet(int powerMode) {
         try {
             Method setMode = Class.forName("android.view.SurfaceControl")
                     .getMethod("setDisplayPowerMode", IBinder.class, int.class);
             for (IBinder token : displayTokens()) {
                 try {
-                    setMode.invoke(null, token, mode);
+                    setMode.invoke(null, token, powerMode);
+                } catch (Throwable ignored) {
+                    // logged the first time
+                }
+            }
+        } catch (Throwable ignored) {
+            // logged the first time
+        }
+    }
+
+    // -- backlight at its lowest ------------------------------------------
+
+    /** Every screen's brightness at its minimum (true), or back (false).
+     *  "Temporary" brightness: the user's own brightness setting is never
+     *  changed, and Android drops it by itself when the screen sleeps. */
+    private static boolean setDark(boolean dark) {
+        boolean done = false;
+        try {
+            Object global = displayManagerGlobal();
+            int[] ids = (int[]) global.getClass().getMethod("getDisplayIds").invoke(global);
+            Method temporary = global.getClass().getMethod("setTemporaryBrightness",
+                    int.class, float.class);
+            for (int id : ids) {
+                try {
+                    temporary.invoke(global, id, dark ? 0.0f : Float.NaN);
                     done = true;
+                    System.out.println("INFO display " + id + (dark ? " dark: ok" : " brightness back: ok"));
                 } catch (Throwable t) {
-                    System.out.println("INFO screen power: " + Server.describe(t));
+                    System.out.println("INFO display " + id + " brightness: " + Server.describe(t));
                 }
             }
         } catch (Throwable t) {
-            System.out.println("INFO screen power: " + Server.describe(t));
-        }
-        if (done) {
-            off = mode == MODE_OFF;
-            try {
-                if (off) {
-                    MARKER.createNewFile();
-                } else {
-                    MARKER.delete();
-                }
-            } catch (IOException | SecurityException ignored) {
-                // only a safety net
-            }
-            System.out.println("INFO screens " + (off ? "off" : "on"));
+            System.out.println("INFO brightness: " + Server.describe(t));
         }
         return done;
+    }
+
+    private static void setDarkQuiet() {
+        try {
+            Object global = displayManagerGlobal();
+            int[] ids = (int[]) global.getClass().getMethod("getDisplayIds").invoke(global);
+            Method temporary = global.getClass().getMethod("setTemporaryBrightness",
+                    int.class, float.class);
+            for (int id : ids) {
+                try {
+                    temporary.invoke(global, id, 0.0f);
+                } catch (Throwable ignored) {
+                    // logged the first time
+                }
+            }
+        } catch (Throwable ignored) {
+            // logged the first time
+        }
+    }
+
+    private static Object displayManagerGlobal() throws Exception {
+        Class<?> globalClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+        return globalClass.getDeclaredMethod("getInstance").invoke(null);
     }
 
     /** Tokens of every physical screen (both screens of the AYN Thor). */
     private static List<IBinder> displayTokens() throws Exception {
         List<IBinder> tokens = new ArrayList<>();
         Class<?> surfaceControl = Class.forName("android.view.SurfaceControl");
+        Class<?> source = surfaceControl;
+        long[] ids;
         try {
             // Android 10 to 13
-            long[] ids = (long[]) surfaceControl.getMethod("getPhysicalDisplayIds").invoke(null);
-            Method token = surfaceControl.getMethod("getPhysicalDisplayToken", long.class);
-            for (long id : ids) {
-                IBinder binder = (IBinder) token.invoke(null, id);
-                if (binder != null) {
-                    tokens.add(binder);
-                }
-            }
-            return tokens;
+            ids = (long[]) surfaceControl.getMethod("getPhysicalDisplayIds").invoke(null);
         } catch (NoSuchMethodException e) {
             // Android 14+: moved to DisplayControl, in services.jar
+            source = loadDisplayControl();
+            ids = (long[]) source.getMethod("getPhysicalDisplayIds").invoke(null);
         }
-        Class<?> displayControl = loadDisplayControl();
-        long[] ids = (long[]) displayControl.getMethod("getPhysicalDisplayIds").invoke(null);
-        Method token = displayControl.getMethod("getPhysicalDisplayToken", long.class);
+        Method token = source.getMethod("getPhysicalDisplayToken", long.class);
         for (long id : ids) {
             IBinder binder = (IBinder) token.invoke(null, id);
             if (binder != null) {

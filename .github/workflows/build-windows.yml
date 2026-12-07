@@ -63,7 +63,7 @@ jobs:
 
       - name: Build ThorMirror.exe
         run: >
-          pyinstaller --noconfirm --clean --windowed --name ThorMirror
+          pyinstaller --noconfirm --clean --windowed --noupx --name ThorMirror
           --collect-binaries av --collect-submodules av --collect-data _sounddevice_data
           --icon docs/icon.ico --add-data "docs/icon-64.png;docs"
           --version-file version_info.txt
@@ -116,6 +116,10 @@ jobs:
           if (Test-Path pt/platform-tools/NOTICE.txt) {
             Copy-Item pt/platform-tools/NOTICE.txt "$out/licenses/platform-tools-NOTICE.txt"
           }
+          # SHA-256 of every program file, to check a download against this build
+          Get-ChildItem $out -Recurse -Include *.exe, *.dll, *.jar | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $($_.Path.Substring((Resolve-Path $out).Path.Length + 1))" } |
+            Out-File -Encoding ascii "$out/SHA256SUMS.txt"
           Compress-Archive -Path $out -DestinationPath "$name.zip"
           "ZIP_NAME=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 

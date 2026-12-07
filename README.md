@@ -45,7 +45,8 @@ not copyrighted art), then remove this comment block:
 | 🖱️ **Control from the PC** | Mouse = touch on the screen under it, right click = Back, middle click = Home, keyboard = keys. |
 | 📋 **Shared clipboard** | `Ctrl+V` pastes the PC's text on the console; what you copy on the console lands in the PC's clipboard. |
 | 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A small corner indicator shows USB / Wi-Fi, the quality and the pictures per second. |
-| 🌙 **Console screen off** | Optional: the console's screen goes dark while mirroring (less heat, longer battery) and lights up again at the end. |
+| 🌙 **Console screen dark or off** | Optional: *Dark* (lowest backlight, the console's buttons still work) or *Off* (panels off, control it from the PC). Back to normal at the end. |
+| 🧊 **Cooler console** | The console runs at 60 Hz while mirroring, so it heats much less. Its own setting comes back at the end. |
 | 🪟 **Simple app** | A menu, then buttons over the picture when you move the mouse. Fits screens with Windows scaling. Remembers your choices. |
 
 <p align="center">
@@ -74,7 +75,8 @@ not copyrighted art), then remove this comment block:
 
 - **Move the mouse** to show the buttons: Menu, Screen, Quality, Layout, Sound, Control, Console screen off, Full screen, Info.
 - Mode changes glide into place, and the last picture stays on screen while the capture restarts (every 3 minutes) or switches between USB and Wi-Fi.
-- **Console screen off** (menu or toolbar, `O`): only the panels go dark, the console keeps running and the picture still comes to the PC. It lights up again when you go back to the menu, close Thor Mirror or turn the option off. If Thor Mirror is killed, the screen lights up at the next start, or press the console's power button twice.
+- **Console screen** (menu or toolbar, `O`): *Dark* puts the backlight at its lowest and the console's buttons and touch keep working. *Off* turns the panels off: on the AYN Thor its own buttons and touch then sleep too, so control it from the PC. The picture still comes to the PC either way, and the screens come back when you go back to the menu, close Thor Mirror or change the option. If Thor Mirror is killed, they come back at the next start, or press the console's power button twice.
+- **Cooler console** (menu, on by default): 60 Hz on the console while mirroring instead of up to 120 Hz, for less heat.
 - **Unplug the cable** whenever you like: the picture comes back over Wi-Fi (the PC and the console must be on the same network).
 - **`Esc`** goes back to the menu.
 
@@ -88,7 +90,7 @@ not copyrighted art), then remove this comment block:
 | `L` | Both screens: stacked › side by side › Thor view |
 | `Q` · `1`–`4` | Quality: next · Smooth / Balanced / Quality / Max |
 | `F` | Corner info: USB / Wi-Fi, quality, pictures per second |
-| `O` | Console screen off / on (control off) |
+| `O` | Console screen: on › dark › off (control off) |
 | `T` | Thor view: set up the small buttons (control off) |
 | `H` / `F1` | Help |
 
@@ -126,7 +128,9 @@ Some apps forbid capturing their sound: they stay silent on the PC.
 > 1. *Windows Security › Virus & threat protection › Manage settings › Exclusions › Add an exclusion › Folder*, and pick the Thor Mirror folder.
 > 2. *Protection history* › the alert › *Actions › Restore*.
 >
-> Reports to Microsoft help remove the false alert for everyone: [submit the file](https://www.microsoft.com/wdsi/filesubmission) as a software developer or user.
+> Reports to Microsoft help remove the false alert for everyone: [submit the file](https://www.microsoft.com/wdsi/filesubmission) as a software developer or user. `SHA256SUMS.txt` in the zip lets you check that your files are the ones built by GitHub.
+>
+> Only a code-signing certificate makes the blue "Windows protected your PC" screen go away for good; Thor Mirror does not have one yet.
 
 | Problem | Try |
 |---|---|

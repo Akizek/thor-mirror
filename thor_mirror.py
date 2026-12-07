@@ -94,6 +94,16 @@ SOUND_MODES = ("console", "pc", "both")
 LAYOUTS = ("stacked", "side", "thor")
 LAYOUT_NAMES = {"stacked": "Stacked", "side": "Side by side", "thor": "Thor view"}
 SOUND_NAMES = {"console": "console", "pc": "PC", "both": "console + PC"}
+# The console's screens while mirroring -> byte sent to the console program
+SCREEN_CODES = {"off": 0, "dark": 1, "on": 2}
+CONSOLE_SCREEN_NAMES = {"on": "on", "dark": "dark", "off": "off"}
+CONSOLE_SCREEN_HINTS = {
+    "on": "The console's screen stays as it is while mirroring.",
+    "dark": "Backlight at its lowest: less heat and battery. The console's buttons "
+            "and touch keep working.",
+    "off": "Screens fully off: the most savings, but on the AYN Thor the console's "
+           "own buttons and touch stop. Control it from the PC.",
+}
 SCREEN_NAMES = {"main": "main screen", "bottom": "bottom screen", "both": "both screens"}
 
 
@@ -143,8 +153,39 @@ def adb(*args, timeout=10):
         return ""
 
 
+def adb_host(request, timeout=3):
+    """Asks the adb server directly (its local socket), without starting a
+    new adb.exe each time: the device list is checked every 2 s, and a
+    program that keeps starting hidden processes looks suspicious to
+    antivirus behaviour checks (and wastes the PC's time). None on failure."""
+    import socket
+    port = int(os.environ.get("ANDROID_ADB_SERVER_PORT", "5037") or 5037)
+
+    def exactly(sock, count):
+        data = b""
+        while len(data) < count:
+            chunk = sock.recv(count - len(data))
+            if not chunk:
+                raise OSError("closed")
+            data += chunk
+        return data
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+            sock.sendall(f"{len(request):04x}{request}".encode("ascii"))
+            if exactly(sock, 4) != b"OKAY":
+                return None
+            length = int(exactly(sock, 4), 16)
+            return exactly(sock, length).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+
+
 def list_devices():
-    """[(serial, state)] from 'adb devices'."""
+    """[(serial, state)] from the adb server, or from 'adb devices'."""
+    out = adb_host("host:devices")
+    if out is not None:
+        return [tuple(line.split("\t")[:2]) for line in out.splitlines()
+                if len(line.split("\t")) >= 2]
     out = adb("devices", timeout=5)
     devices = []
     for line in out.splitlines()[1:]:
@@ -221,6 +262,28 @@ def connect_wifi(fixed_ip=None):
             if "connected to" in adb("connect", target, timeout=8):
                 return target
     return None
+
+
+REFRESH_KEYS = ("peak_refresh_rate", "min_refresh_rate")
+
+
+def read_refresh(serial):
+    """The console's refresh rate settings: {key: value or None}."""
+    values = {}
+    for key in REFRESH_KEYS:
+        out = adb("-s", serial, "shell", f"settings get system {key}").strip()
+        values[key] = None if (not out or out == "null" or " " in out) else out
+    return values
+
+
+def write_refresh(serial, values):
+    """Sets (or removes, for None) the refresh rate settings."""
+    for key in REFRESH_KEYS:
+        value = values.get(key)
+        if value is None:
+            adb("-s", serial, "shell", f"settings delete system {key}")
+        else:
+            adb("-s", serial, "shell", f"settings put system {key} {value}")
 
 
 def list_screens(serial):
@@ -1074,12 +1137,12 @@ class AudioPlayer:
 class Companion:
     """The program on the device, for sound and control."""
 
-    def __init__(self, serial, sound, control, screen_off=False):
+    def __init__(self, serial, sound, control, screen="on"):
         self.serial = serial
         self.sound = sound              # "console", "pc" or "both"
         self.want_control = control
-        self.screen_off = False         # the console's screen is off now
-        self.want_screen_off = screen_off
+        self.screen = "on"              # the console's screens now: on, dark, off
+        self.want_screen = screen
         self.power_socket = None
         self.power_lock = threading.Lock()
         self.proc = None
@@ -1096,7 +1159,7 @@ class Companion:
 
     def start(self):
         """Blocking (run it in a background thread). Returns self."""
-        if self.sound == "console" and not self.want_control and not self.want_screen_off:
+        if self.sound == "console" and not self.want_control and self.want_screen == "on":
             return self
         jar = os.path.join(HERE, SERVER_JAR)
         if not os.path.isfile(jar):
@@ -1116,8 +1179,8 @@ class Companion:
             self._open_audio()
         if self.want_control:
             self._open_control()
-        if self.want_screen_off:
-            self.set_screen_off(True)
+        if self.want_screen != "on":
+            self.set_screen(self.want_screen)
         return self
 
     def _launch(self, jar):
@@ -1244,47 +1307,50 @@ class Companion:
 
     # -- the console's screen ------------------------------------------------
 
-    def set_screen_off(self, off):
-        """Turns the console's screens off (the picture still comes to the PC)
-        or on again. Waits for the console's answer (1 s at most)."""
+    def set_screen(self, mode):
+        """The console's screens while mirroring (the picture still comes to
+        the PC): "dark" = backlight at its lowest, the console's own buttons
+        and touch keep working; "off" = panels off (on the AYN Thor this also
+        stops the console's own buttons and touch); "on" = back to normal.
+        Waits for the console's answer (2 s at most)."""
         with self.power_lock:
-            return self._set_screen_off(off)
+            return self._set_screen(mode)
 
-    def _set_screen_off(self, off):
-        self.want_screen_off = off
-        if off == self.screen_off:
+    def _set_screen(self, mode):
+        self.want_screen = mode
+        if mode == self.screen:
             return True
         sock = self.power_socket
         if sock is None:
-            if not off or self.port is None:
-                return not off
+            if mode == "on" or self.port is None:
+                return mode == "on"
             try:
                 sock, header = self._connect("POWER")
             except OSError as exc:
-                self.notes.append(f"Screen off: no connection ({exc})")
+                self.notes.append(f"Console screen: no connection ({exc})")
                 return False
             if not header.startswith("OK"):
-                log(f"Screen off: {header}")
-                self.notes.append("Screen off is not possible on this device. "
+                log(f"Console screen: {header}")
+                self.notes.append("The console's screen cannot be changed on this device. "
                                   "Details in thor_mirror.log")
                 return False
             self.power_socket = sock
         try:
-            sock.settimeout(1.0)
-            sock.sendall(bytes([0 if off else 2]))
+            sock.settimeout(2.0)
+            sock.sendall(bytes([SCREEN_CODES[mode]]))
             answer = sock.recv(1)
             sock.settimeout(None)
         except OSError as exc:
-            log(f"Screen off: {exc}")
+            log(f"Console screen: {exc}")
             self.power_socket = None
             return False
         if answer != b"\x01":
-            log("Screen off: the console could not change its screens")
-            if off:
-                self.notes.append("Screen off did not work on this device.")
+            log(f"Console screen: the console could not switch to '{mode}'")
+            if mode != "on":
+                self.notes.append("This did not work on this device. Details in thor_mirror.log")
             return False
-        self.screen_off = off
-        log("Console screen: " + ("off" if off else "on"))
+        self.screen = mode
+        log(f"Console screen: {mode}")
         return True
 
     # -- events (main thread) ------------------------------------------------
@@ -1317,8 +1383,8 @@ class Companion:
         return self.control_socket is not None
 
     def stop(self):
-        if self.screen_off:
-            self.set_screen_off(False)      # light the console up again first
+        if self.screen != "on":
+            self.set_screen("on")           # light the console up again first
         self.alive = False
         with self.lock:
             sockets, self.sockets = self.sockets, []
@@ -1514,12 +1580,19 @@ class Mirror:
             self.quality = "balanced"
         # The small corner indicator (link, quality, pictures per second)
         self.show_info = bool(self.settings.get("show_info", True))
-        self.screen_off = bool(self.settings.get("screen_off", False))
+        # The console's screens while mirroring: on, dark or off
+        self.console_screen = self.settings.get("console_screen")
+        if self.console_screen not in SCREEN_CODES:
+            self.console_screen = "dark" if self.settings.get("screen_off") else "on"
         self.sound = args.sound or self.settings.get("sound", "console")
         if self.sound not in SOUND_MODES:
             self.sound = "console"
         self.control = bool(self.settings.get("control", False)) if args.control is None \
             else args.control == "on"
+        # "Cooler console": refresh rate capped at 60 Hz while mirroring
+        self.cool = bool(self.settings.get("cool", True))
+        self.cool_on = None             # serial where the cap is set now
+        self.cool_busy = False
         self.companion = None
         self.companion_busy = False     # a companion is starting
         self.companion_retry = 0.0
@@ -1558,6 +1631,10 @@ class Mirror:
         self.snap_until = 0.0           # window resized by hand: no glide
         self.ignore_resize_until = 0.0
         self.animating = False
+        self.home_since = time.monotonic()  # the menu slides in
+        self.home_map = (1.0, 0, 0)     # menu page: scale and position
+        self.home_height = 900
+        self.fade_since = time.monotonic()  # fade from black between pages
         self.show_help = False
         self.dirty = True
         self.fps_count = 0
@@ -1615,9 +1692,10 @@ class Mirror:
         data.update(screen=self.screen_choice, layout=self.layout,
                     quality=self.quality, show_info=self.show_info,
                     sound=self.sound, control=self.control,
-                    screen_off=self.screen_off,
+                    console_screen=self.console_screen, cool=self.cool,
                     sizes={k: list(v) for k, v in self.known_sizes.items()})
         data.pop("show_fps", None)
+        data.pop("screen_off", None)
         if not self.fullscreen:
             data["window"] = list(self.window.get_size())
         self.settings = data
@@ -1757,8 +1835,73 @@ class Mirror:
         self.need_connect = True
         self.next_try = 0
 
+    def set_cool(self, on):
+        if on == self.cool:
+            return
+        self.cool = on
+        self.save()
+        self.dirty = True
+        if self.state == "mirror":
+            self.toast("Cooler console: 60 Hz while mirroring" if on
+                       else "Cooler console: off")
+
+    def _cool_work(self, serial, cap):
+        """Background: caps the refresh rate at 60 Hz, or puts it back. The
+        console's own values are kept in settings.json first, so they come
+        back even after a crash (at the next connection)."""
+        try:
+            saved = self.settings.get("refresh_restore")
+            if cap:
+                if not saved:
+                    saved = read_refresh(serial)
+                    self.settings["refresh_restore"] = saved
+                    save_settings(self.settings)
+                write_refresh(serial, {key: "60.0" for key in REFRESH_KEYS})
+                self.cool_on = serial
+                log(f"Cooler console: 60 Hz (was {saved})")
+            else:
+                if saved:
+                    write_refresh(serial, saved)
+                    log(f"Cooler console: refresh rate back to {saved}")
+                self.settings.pop("refresh_restore", None)
+                save_settings(self.settings)
+                self.cool_on = None
+        except Exception as exc:
+            log(f"Cooler console: {exc}")
+        finally:
+            self.cool_busy = False
+
+    def sync_cool(self):
+        """Main loop: the 60 Hz cap follows the option while mirroring."""
+        if self.cool_busy or not self.serial or self.state != "mirror" \
+                or self.need_connect or self.connecting:
+            return
+        want = self.cool
+        pending_restore = bool(self.settings.get("refresh_restore"))
+        if want and self.cool_on != self.serial:
+            pass
+        elif not want and (self.cool_on or pending_restore):
+            pass
+        else:
+            return
+        self.cool_busy = True
+        threading.Thread(target=self._cool_work, args=(self.serial, want), daemon=True).start()
+
+    def uncool_now(self, wait=False):
+        """End of mirroring: the console's own refresh rate comes back."""
+        if not self.cool_on and not self.settings.get("refresh_restore"):
+            return
+        serial = self.serial or self.cool_on
+        if not serial:
+            return
+        if wait:
+            self._cool_work(serial, False)
+        else:
+            self.cool_busy = True
+            threading.Thread(target=self._cool_work, args=(serial, False), daemon=True).start()
+
     def companion_wanted(self):
-        return self.sound != "console" or self.control or self.screen_off
+        return self.sound != "console" or self.control or self.console_screen != "on"
 
     def ensure_companion(self):
         """Starts, changes or stops the console program (sound, control,
@@ -1782,12 +1925,12 @@ class Mirror:
             return
         if current and current.serial == self.serial and current.alive \
                 and current.sound == self.sound and current.want_control == self.control:
-            if current.want_screen_off != self.screen_off and not current.failed:
+            if current.want_screen != self.console_screen and not current.failed:
                 self.companion_busy = True
 
-                def change(companion=current, off=self.screen_off):
+                def change(companion=current, mode=self.console_screen):
                     try:
-                        done = companion.set_screen_off(off)
+                        done = companion.set_screen(mode)
                         if not done and companion.notes:
                             self.toast(companion.notes[-1], 6)
                     finally:
@@ -1804,7 +1947,7 @@ class Mirror:
             threading.Thread(target=current.stop, daemon=True).start()
 
         def start(serial=self.serial, sound=self.sound, control=self.control,
-                  off=self.screen_off):
+                  off=self.console_screen):
             try:
                 self.companion_ready = Companion(serial, sound, control, off).start()
             finally:
@@ -1884,6 +2027,7 @@ class Mirror:
 
     def start_mirror(self):
         self.state = "mirror"
+        self.fade_since = time.monotonic()
         self.views = []
         self.anim.forget(("box",))
         self.quick_fails = 0
@@ -1899,6 +2043,9 @@ class Mirror:
         self.toast("Move the mouse for the buttons. Esc: back to the menu.", 4)
 
     def go_home(self):
+        self.uncool_now()
+        self.home_since = self.fade_since = time.monotonic()
+        self.toast_text = ""
         self.close_streams()
         self.stop_companion()
         self.stop_pad()
@@ -1977,7 +2124,7 @@ class Mirror:
             try:
                 with open(log_path, "w", encoding="utf-8") as out:
                     cmd = [sys.executable.replace("pythonw.exe", "python.exe"),
-                           "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
+                           "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--noupx",
                            "--name", "ThorMirror", "--collect-binaries", "av",
                            "--collect-submodules", "av",
                            "--collect-data", "_sounddevice_data",
@@ -2060,110 +2207,234 @@ class Mirror:
                 self.dirty = True
         threading.Thread(target=work, daemon=True).start()
 
+    # -- the menu: drawn on its own page, which slides in and fits any window --
+
+    def wrap(self, text, font, width):
+        """Lines of text that fit the width."""
+        lines, line = [], ""
+        for word in text.split():
+            test = f"{line} {word}".strip()
+            if font.size(test)[0] <= width or not line:
+                line = test
+            else:
+                lines.append(line)
+                line = word
+        if line:
+            lines.append(line)
+        return lines
+
+    def segmented(self, page, key, rect, items, mouse, held, font=None):
+        """A row of choices with a gold pill that slides to the chosen one.
+        items: [(text, action, selected)]. Returns Buttons for the clicks."""
+        font = font or (self.font if rect[3] >= 44 else self.small)
+        x, y, w, h = rect
+        pygame.draw.rect(page, PANEL, rect, border_radius=12)
+        count = len(items)
+        each = (w - 8) / count
+        chosen = next((i for i, item in enumerate(items) if item[2]), None)
+        buttons = []
+        for i, (text, action, _) in enumerate(items):
+            seg = pygame.Rect(int(x + 4 + i * each), y + 4, int(each), h - 8)
+            button = Button(seg, text, action, kind="ghost")
+            button.key = f"{key}:{i}"
+            hover = self.anim.go(("hover", button.key), 1.0 if seg.collidepoint(mouse) else 0.0, 18)
+            press = self.anim.go(("press", button.key),
+                                 1.0 if (seg.collidepoint(mouse) and held) else 0.0, 30)
+            if hover > 0.01 and i != chosen:
+                layer = pygame.Surface(seg.size, pygame.SRCALPHA)
+                pygame.draw.rect(layer, (255, 255, 255, int(22 * hover + 18 * press)),
+                                 layer.get_rect(), border_radius=9)
+                page.blit(layer, seg.topleft)
+            buttons.append(button)
+        if chosen is not None:
+            px = self.anim.go(("seg", key), float(chosen), 16)
+            pill = pygame.Rect(int(x + 4 + px * each), y + 4, int(each), h - 8)
+            press = max(self.anim.values.get(("press", f"{key}:{chosen}"), 0.0), 0.0)
+            pill = pill.inflate(-int(pill.w * 0.03 * press), -int(pill.h * 0.06 * press))
+            glow = pygame.Surface((pill.w + 12, pill.h + 12), pygame.SRCALPHA)
+            pygame.draw.rect(glow, (*ACCENT, 45), glow.get_rect(), border_radius=14)
+            page.blit(glow, (pill.x - 6, pill.y - 6))
+            pygame.draw.rect(page, ACCENT, pill, border_radius=9)
+        else:
+            px = -10.0
+        now = time.monotonic()
+        for i, button in enumerate(buttons):
+            near = max(0.0, 1.0 - abs(px - i))      # under the pill: dark text
+            color = mix(TEXT, ACCENT_TEXT, near)
+            text = button.text
+            if font.size(text)[0] > button.rect.w - 10:
+                font_used = self.small
+            else:
+                font_used = font
+            label = font_used.render(text, True, color)
+            page.blit(label, label.get_rect(center=button.rect.center))
+            for rkey, pos, start in self.ripples:
+                if rkey != button.key:
+                    continue
+                progress = (now - start) / 0.45
+                if 0 <= progress < 1:
+                    seg = button.rect
+                    layer = pygame.Surface(seg.size, pygame.SRCALPHA)
+                    radius = int(max(seg.w, seg.h) * (0.2 + 1.1 * ease(progress)))
+                    pygame.draw.circle(layer, (255, 255, 255, int(60 * (1 - progress))),
+                                       (pos[0] - seg.x, pos[1] - seg.y), radius)
+                    mask = pygame.Surface(seg.size, pygame.SRCALPHA)
+                    pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=9)
+                    layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+                    page.blit(layer, seg.topleft)
+                    self.anim.moving = True
+        return buttons
+
     def draw_home(self, mouse):
         win_w, win_h = self.window.get_size()
         self.window.fill(BG)
+        now = time.monotonic()
         width = min(760, win_w - 40)
-        x = (win_w - width) // 2
+        page_w = width + 40
+        page = pygame.Surface((page_w, 1400), pygame.SRCALPHA)
+        # where the page goes: computed from last frame's height (stable)
+        content_h = getattr(self, "home_height", 900)
+        scale = min(1.0, (win_h - 20) / content_h)
+        out_w, out_h = int(page_w * scale), int(content_h * scale)
+        ox, oy = (win_w - out_w) // 2, max(10, (win_h - out_h) // 2)
+        # the page slides up and fades in when the menu opens
+        enter = ease(min(1.0, (now - self.home_since) / 0.35))
+        if enter < 1:
+            self.anim.moving = True
+        oy += int(24 * (1 - enter))
+        mouse = ((mouse[0] - ox) / scale, (mouse[1] - oy) / scale)
+        self.home_map = (scale, ox, oy)
+        held = pygame.mouse.get_pressed()[0]
+        x, y = 20, 10
         buttons = []
 
-        # Content height, to center it vertically
-        both = self.screen_choice == "both"
-        content_h = 800 + (60 if both else 0) + 26 * len(self.info_lines) + (30 if self.busy else 0)
-        y = max(16, (win_h - content_h) // 2)
+        def heading(text, at_x, at_y):
+            page.blit(self.font.render(text, True, MUTED), (at_x, at_y))
 
         title = self.title_font.render(APP, True, TEXT)
-        self.window.blit(title, (x, y))
+        page.blit(title, (x, y))
         version = self.small.render(f"v{VERSION}  -  made for the AYN Thor", True, MUTED)
-        self.window.blit(version, (x + title.get_width() + 14, y + 16))
+        page.blit(version, (x + title.get_width() + 14, y + 16))
         y += 54
 
+        # Device card, with a dot that breathes while it looks
         text, color = self.device_text()
-        pygame.draw.rect(self.window, PANEL, (x, y, width, 44), border_radius=10)
-        pygame.draw.circle(self.window, color, (x + 22, y + 22), 7)
-        self.window.blit(self.small.render(text, True, TEXT), (x + 40, y + 12))
+        pygame.draw.rect(page, PANEL, (x, y, width, 44), border_radius=10)
+        pulse = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 200).x
+        halo = pygame.Surface((30, 30), pygame.SRCALPHA)
+        pygame.draw.circle(halo, (*color, int(70 * pulse)), (15, 15), 7 + int(6 * pulse))
+        page.blit(halo, (x + 7, y + 7))
+        pygame.draw.circle(page, color, (x + 22, y + 22), 7)
+        page.blit(self.small.render(text, True, TEXT), (x + 40, y + 12))
+        self.anim.moving = True                      # the dot breathes
         y += 62
 
-        self.window.blit(self.font.render("Screen", True, MUTED), (x, y))
+        both = self.screen_choice == "both"
+        heading("Screen", x, y)
         y += 32
-        buttons += row_of_buttons(x, y, width, 46, [
+        buttons += self.segmented(page, "screen", (x, y, width, 50), [
             ("Main screen", lambda: self.set_screen("main"), self.screen_choice == "main"),
             ("Bottom screen", lambda: self.set_screen("bottom"), self.screen_choice == "bottom"),
             ("Both screens", lambda: self.set_screen("both"), both),
-        ])
+        ], mouse, held)
         y += 58
-        if both:
-            buttons += row_of_buttons(x, y, width, 40, [
+        # the layout row opens and closes smoothly
+        open_level = self.anim.go("layout_row", 1.0 if both else 0.0, 14)
+        if open_level > 0.01:
+            row = pygame.Surface((width, 44), pygame.SRCALPHA)
+            row_buttons = self.segmented(row, "layout", (0, 0, width, 42), [
                 ("Stacked", lambda: self.set_layout("stacked"), self.layout == "stacked"),
                 ("Side by side", lambda: self.set_layout("side"), self.layout == "side"),
                 ("Thor view + buttons", lambda: self.set_layout("thor"), self.layout == "thor"),
-            ])
-            y += 60
+            ], (mouse[0] - x, mouse[1] - y), held)
+            row.set_alpha(int(255 * open_level))
+            page.blit(row, (x, y))
+            if open_level > 0.5:
+                for button in row_buttons:
+                    button.rect.move_ip(x, y)
+                buttons += row_buttons
+            y += int(54 * open_level)
+        y += 6
 
-        self.window.blit(self.font.render("Quality", True, MUTED), (x, y))
+        heading("Quality", x, y)
         y += 32
-        buttons += row_of_buttons(x, y, width, 46, [
+        buttons += self.segmented(page, "quality", (x, y, width, 50), [
             (QUALITIES[q][0], (lambda q=q: self.choose_quality(q)), self.quality == q)
             for q in QUALITY_ORDER
-        ])
-        y += 54
-        label, scale, usb, wifi = QUALITIES[self.quality]
-        hint = (f"{QUALITY_HINTS[self.quality]}  "
-                f"USB {usb} Mbit/s, Wi-Fi {wifi} Mbit/s")
-        self.window.blit(self.small.render(hint, True, MUTED), (x, y))
-        y += 40
+        ], mouse, held)
+        y += 56
+        label, scale_q, usb, wifi = QUALITIES[self.quality]
+        hint = f"{QUALITY_HINTS[self.quality]}  USB {usb} Mbit/s, Wi-Fi {wifi} Mbit/s"
+        page.blit(self.small.render(hint, True, MUTED), (x, y))
+        y += 38
 
-        self.window.blit(self.font.render("Sound", True, MUTED), (x, y))
         half = (width - 20) // 2
-        self.window.blit(self.font.render("Control from the PC", True, MUTED),
-                         (x + half + 20, y))
+        heading("Sound", x, y)
+        heading("Control from the PC", x + half + 20, y)
         y += 32
-        buttons += row_of_buttons(x, y, half, 44, [
+        buttons += self.segmented(page, "sound", (x, y, half, 48), [
             ("Console", lambda: self.set_sound("console"), self.sound == "console"),
             ("PC", lambda: self.set_sound("pc"), self.sound == "pc"),
             ("Both", lambda: self.set_sound("both"), self.sound == "both"),
-        ], gap=8)
-        buttons += row_of_buttons(x + half + 20, y, half, 44, [
+        ], mouse, held)
+        buttons += self.segmented(page, "control", (x + half + 20, y, half, 48), [
             ("Off", lambda: self.set_control(False), not self.control),
             ("On", lambda: self.set_control(True), self.control),
-        ], gap=8)
-        y += 52
-        if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
-            missing = self.small.render(
-                "thor-mirror-server.jar is missing: sound on the PC, control and "
-                "screen off will not work." + ("" if FROZEN else " Click 'Build console part'."),
-                True, WARN)
-            self.window.blit(missing, (x, y + 22))
+        ], mouse, held)
+        y += 54
         sound_hint = {"console": "Sound stays on the console.",
                       "pc": "Sound on the PC, the console is silent.",
                       "both": "Sound on the PC and on the console."}[self.sound]
         control_hint = ("Mouse = touch, right click = Back, keyboard = keys."
                         if self.control else "The PC only shows the picture.")
-        self.window.blit(self.small.render(sound_hint, True, MUTED), (x, y))
-        self.window.blit(self.small.render(control_hint, True, MUTED), (x + half + 20, y))
-        y += 44
-        if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
-            y += 24                         # room for the warning above
+        page.blit(self.small.render(sound_hint, True, MUTED), (x, y))
+        page.blit(self.small.render(control_hint, True, MUTED), (x + half + 20, y))
+        y += 40
 
-        self.window.blit(self.font.render("Console screen while mirroring", True, MUTED), (x, y))
+        heading("Console screen while mirroring", x, y)
+        heading("Cooler console", x + half + 20, y)
         y += 32
-        buttons += row_of_buttons(x, y, half, 44, [
-            ("Stays on", lambda: self.set_screen_off(False), not self.screen_off),
-            ("Turned off", lambda: self.set_screen_off(True), self.screen_off),
-        ], gap=8)
-        off_hint = ("Off while mirroring: less heat, longer battery. It lights up "
-                    "again at the end." if self.screen_off
-                    else "The console's screen stays on while mirroring.")
-        hint_lines = [off_hint] if self.small.size(off_hint)[0] <= half else \
-            [off_hint[:off_hint.index(":") + 1], off_hint[off_hint.index(":") + 2:]]
-        for index, line in enumerate(hint_lines):
-            self.window.blit(self.small.render(line, True, MUTED),
-                             (x + half + 20, y + 2 + index * 21 + (11 if len(hint_lines) == 1 else 0)))
-        y += 62
+        buttons += self.segmented(page, "console", (x, y, half, 48), [
+            ("Stays on", lambda: self.set_console_screen("on"), self.console_screen == "on"),
+            ("Dark", lambda: self.set_console_screen("dark"), self.console_screen == "dark"),
+            ("Off", lambda: self.set_console_screen("off"), self.console_screen == "off"),
+        ], mouse, held)
+        buttons += self.segmented(page, "cool", (x + half + 20, y, half, 48), [
+            ("Off", lambda: self.set_cool(False), not self.cool),
+            ("On (60 Hz)", lambda: self.set_cool(True), self.cool),
+        ], mouse, held)
+        y += 54
+        left = self.wrap(CONSOLE_SCREEN_HINTS[self.console_screen], self.small, half)
+        right = self.wrap("Caps the console at 60 images per second while mirroring: "
+                          "it heats much less. Back to normal at the end." if self.cool else
+                          "The console keeps its own refresh rate (up to 120 Hz on the "
+                          "Thor): more heat.", self.small, half)
+        for i, line in enumerate(left):
+            page.blit(self.small.render(line, True, MUTED), (x, y + i * 21))
+        for i, line in enumerate(right):
+            page.blit(self.small.render(line, True, MUTED), (x + half + 20, y + i * 21))
+        y += max(len(left), len(right)) * 21 + 14
 
+        if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
+            for line in self.wrap("thor-mirror-server.jar is missing: sound on the PC, "
+                                  "control and the console screen options will not work."
+                                  + ("" if FROZEN else " Click 'Build console part'."),
+                                  self.small, width):
+                page.blit(self.small.render(line, True, WARN), (x, y))
+                y += 21
+            y += 8
+
+        # Start: breathes gently when the console is ready on USB
         start = Button((x, y, width, 64), "Start", self.start_mirror, kind="go",
                        enabled=not self.busy)
+        if self.usb and not self.busy:
+            glow_level = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 120).x
+            glow = pygame.Surface((width + 24, 88), pygame.SRCALPHA)
+            pygame.draw.rect(glow, (*GO_HOVER, int(28 + 40 * glow_level)), glow.get_rect(),
+                             border_radius=20)
+            page.blit(glow, (x - 12, y - 12))
         buttons.append(start)
+        start.draw(page, self.font, mouse, self.anim, self.ripples, held)
         y += 80
 
         small_items = [("Show the screens", self.list_screens_task, False),
@@ -2175,20 +2446,27 @@ class Mirror:
         row = row_of_buttons(x, y, width, 38, small_items)
         for button in row:
             button.enabled = not self.busy
+            button.draw(page, self.small, mouse, self.anim, self.ripples, held)
         buttons += row
         y += 52
 
         if self.busy:
-            self.window.blit(self.small.render(self.busy, True, ACCENT), (x, y))
+            dots = "." * (1 + int(now * 2.5) % 3)
+            page.blit(self.small.render(self.busy.rstrip(".") + dots, True, ACCENT), (x, y))
             y += 30
         for line in self.info_lines:
-            self.window.blit(self.small.render(line, True, TEXT), (x, y))
+            page.blit(self.small.render(line, True, TEXT), (x, y))
             y += 26
 
-        held = pygame.mouse.get_pressed()[0]
-        for button in buttons:
-            button.draw(self.window, self.small if button.rect.height < 44 else self.font,
-                        mouse, self.anim, self.ripples, held)
+        self.home_height = y + 10
+        crop = page.subsurface((0, 0, page_w, min(1400, self.home_height)))
+        if scale < 0.999:
+            crop = pygame.transform.smoothscale(crop, (int(page_w * scale),
+                                                       int(crop.get_height() * scale)))
+        if enter < 1:
+            crop = crop.copy()
+            crop.set_alpha(int(255 * enter))
+        self.window.blit(crop, (ox, oy))
         self.buttons = buttons
 
     def set_sound(self, sound):
@@ -2216,21 +2494,25 @@ class Mirror:
                        else "Control from the PC: off")
             self.companion_retry = 0
 
-    def set_screen_off(self, off):
-        """Turns the console's screen off while mirroring (less heat, longer
-        battery). It lights up again when mirroring ends or with this off."""
-        if off == self.screen_off:
+    def set_console_screen(self, mode):
+        """The console's screen while mirroring: on, dark (lowest backlight,
+        the console's own buttons still work) or off (panels off: PC control
+        only on the AYN Thor). It lights up again when mirroring ends."""
+        if mode == self.console_screen:
             return
-        self.screen_off = off
+        self.console_screen = mode
         self.save()
         self.dirty = True
         if self.state == "mirror":
             self.companion_retry = 0
-            self.toast("Console screen: off while mirroring" if off
-                       else "Console screen: on")
+            self.toast({"on": "Console screen: on",
+                        "dark": "Console screen: dark (its buttons still work)",
+                        "off": "Console screen: off (control it from the PC)"}[mode])
 
-    def toggle_screen_off(self):
-        self.set_screen_off(not self.screen_off)
+    def next_console_screen(self):
+        """on -> dark -> off -> on."""
+        order = ["on", "dark", "off"]
+        self.set_console_screen(order[(order.index(self.console_screen) + 1) % 3])
 
     def choose_quality(self, quality):
         self.quality = quality
@@ -2288,7 +2570,8 @@ class Mirror:
         items += [(f"Sound: {SOUND_NAMES[self.sound]}", self.next_sound, False),
                   ("Control: on" if self.control else "Control: off",
                    lambda: self.set_control(not self.control), self.control),
-                  ("Console screen off", self.toggle_screen_off, self.screen_off),
+                  (f"Console: {CONSOLE_SCREEN_NAMES[self.console_screen]}",
+                   self.next_console_screen, self.console_screen != "on"),
                   ("Exit full screen" if self.fullscreen else "Full screen",
                    self.toggle_fullscreen, False),
                   ("Info", self.toggle_info, self.show_info)]
@@ -2480,7 +2763,7 @@ class Mirror:
             parts = [link, QUALITIES[self.quality][0]]
             if self.mode and not switching:
                 parts.append(f"{self.fps_value:.0f} fps")
-            if self.screen_off:
+            if self.console_screen != "on":
                 parts.append("console screen off")
             bright = 1.0 if (self.toolbar_shown or now - self.last_motion < 2.5) else 0.55
             level = self.anim.go("info", bright, 8)
@@ -2543,6 +2826,12 @@ class Mirror:
             self.draw_mirror(mouse)
         if self.show_help:
             self.draw_help(win_w, win_h)
+        fade = (now - self.fade_since) / 0.3
+        if fade < 1:
+            veil = pygame.Surface((win_w, win_h))
+            veil.set_alpha(int(255 * (1 - ease(fade))))
+            self.window.blit(veil, (0, 0))
+            self.anim.moving = True
         pygame.display.flip()
         self.animating = self.anim.moving or bool(self.ripples)
 
@@ -3054,6 +3343,9 @@ class Mirror:
             self.show_help = False
             self.dirty = True
             return
+        if self.state == "home":
+            scale, ox, oy = self.home_map
+            pos = ((pos[0] - ox) / scale, (pos[1] - oy) / scale)
         for button in self.buttons:
             if button.enabled and button.rect.collidepoint(pos):
                 self.ripples.append((button.key, pos, time.monotonic()))
@@ -3178,7 +3470,7 @@ class Mirror:
         elif key == pygame.K_t:
             self.start_teach()
         elif key == pygame.K_o:
-            self.toggle_screen_off()
+            self.next_console_screen()
         return True
 
     # -- main loop -------------------------------------------------------
@@ -3196,15 +3488,18 @@ class Mirror:
                     self.open_pending()
                     self.update_pictures()
                 self.ensure_companion()
+                self.sync_cool()
                 self.ensure_pad()
                 self.teach_tick()
                 self.draw()
                 # About 250 turns a second while mirroring: new pictures are
                 # shown within 4 ms, without keeping a CPU core busy.
-                clock.tick(250 if self.streaming() else (60 if self.animating else 30))
+                clock.tick(250 if self.streaming() else (50 if self.animating else 30))
         finally:
             self.save()
             self.close_streams()
+            if self.state == "mirror":
+                self.uncool_now(wait=True)
             self.stop_companion()
             self.stop_pad()
             pygame.quit()

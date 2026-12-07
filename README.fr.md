@@ -30,7 +30,8 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | 🖱️ **Contrôle depuis le PC** | Souris = toucher l'écran, clic droit = Retour, clic molette = Accueil, clavier = touches. |
 | 📋 **Presse-papiers partagé** | `Ctrl+V` colle le texte du PC sur la console ; ce que tu copies sur la console arrive dans le presse-papiers du PC. |
 | 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un petit indicateur dans le coin affiche USB / Wi-Fi, la qualité et les images par seconde. |
-| 🌙 **Écran de la console éteint** | En option : l'écran de la console s'éteint pendant le miroir (moins de chaleur, plus de batterie) et se rallume à la fin. |
+| 🌙 **Écran de la console sombre ou éteint** | En option : *Dark* (rétroéclairage au minimum, les boutons de la console marchent) ou *Off* (écrans éteints, contrôle depuis le PC). Tout revient à la fin. |
+| 🧊 **Console plus fraîche** | La console tourne à 60 Hz pendant le miroir : elle chauffe beaucoup moins. Son réglage revient à la fin. |
 | 🪟 **Application simple** | Un menu, puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
 
 <p align="center">
@@ -59,7 +60,8 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 
 - **Bouge la souris** pour afficher les boutons : Menu, Écran, Qualité, Disposition, Son, Contrôle, Écran de la console éteint, Plein écran, Info.
 - Les changements de mode glissent en place, et la dernière image reste affichée pendant le redémarrage de la capture (toutes les 3 minutes) ou la bascule USB / Wi-Fi.
-- **Écran de la console éteint** (menu ou barre du haut, `O`) : seuls les écrans s'éteignent, la console continue de tourner et l'image arrive toujours sur le PC. Ils se rallument quand tu reviens au menu, fermes Thor Mirror ou désactives l'option. Si Thor Mirror est tué, l'écran se rallume au démarrage suivant, ou appuie deux fois sur le bouton power de la console.
+- **Écran de la console** (menu ou barre du haut, `O`) : *Dark* met le rétroéclairage au minimum, les boutons et le tactile de la console continuent de marcher. *Off* éteint les écrans : sur l'AYN Thor ses boutons et son tactile s'endorment aussi, contrôle-la depuis le PC. Dans les deux cas l'image arrive sur le PC, et tout revient quand tu reviens au menu, fermes Thor Mirror ou changes l'option. Si Thor Mirror est tué, tout revient au démarrage suivant, ou appuie deux fois sur le bouton power.
+- **Console plus fraîche** (menu, activé par défaut) : 60 Hz sur la console pendant le miroir au lieu de 120 Hz, pour moins chauffer.
 - **Débranche le câble** quand tu veux : l'image revient en Wi-Fi (PC et console sur le même réseau).
 - **`Échap`** revient au menu.
 
@@ -73,7 +75,7 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | `L` | Les deux écrans : superposés › côte à côte › vue Thor |
 | `Q` · `1`–`4` | Qualité : suivante · Smooth / Balanced / Quality / Max |
 | `F` | Info dans le coin : USB / Wi-Fi, qualité, images par seconde |
-| `O` | Écran de la console éteint / allumé (contrôle désactivé) |
+| `O` | Écran de la console : allumé › sombre › éteint (contrôle désactivé) |
 | `T` | Vue Thor : régler les petits boutons (contrôle désactivé) |
 | `H` / `F1` | Aide |
 
@@ -100,7 +102,9 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 > 1. *Sécurité Windows › Protection contre les virus et menaces › Gérer les paramètres › Exclusions › Ajouter une exclusion › Dossier*, puis choisis le dossier de Thor Mirror.
 > 2. *Historique de protection* › l'alerte › *Actions › Restaurer*.
 >
-> Signaler le fichier à Microsoft aide à retirer l'alerte pour tout le monde : [envoyer le fichier](https://www.microsoft.com/wdsi/filesubmission).
+> Signaler le fichier à Microsoft aide à retirer l'alerte pour tout le monde : [envoyer le fichier](https://www.microsoft.com/wdsi/filesubmission). `SHA256SUMS.txt` dans le zip permet de vérifier que tes fichiers sont bien ceux fabriqués par GitHub.
+>
+> Seul un certificat de signature de code fait disparaître pour de bon l'écran bleu « Windows a protégé votre ordinateur » ; Thor Mirror n'en a pas encore.
 
 | Problème | Essaie |
 |---|---|

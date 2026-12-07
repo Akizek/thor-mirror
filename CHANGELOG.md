@@ -5,15 +5,18 @@ All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https:
 ## [0.9.0] - 2026-12-07
 
 ### Added
-- **Console screen off** (optional): in the menu, the toolbar or with `O`, the console's screens go dark while mirroring, for less heat and a longer battery. The console keeps running and the picture still comes to the PC. The screens light up again when mirroring ends, when the option is turned off or when Thor Mirror closes; if Thor Mirror is killed, they light up at the next start.
+- **Console screen while mirroring** (menu, toolbar or `O`): *Stays on*, *Dark* or *Off*. *Dark* puts every screen's backlight at its lowest: the console's own buttons and touch keep working. *Off* turns both panels off for the most savings, but on the AYN Thor the console's own buttons and touch sleep with the panels: control it from the PC. The screens come back when mirroring ends, when the option changes or when Thor Mirror closes; if Thor Mirror is killed, at the next start. A firmware that lights a screen up by itself is overruled every 2 s.
+- **Cooler console** (on by default): the console's refresh rate is capped at 60 Hz while mirroring (the AYN Thor's top screen runs up to 120 Hz, so the video encoder had up to twice the work). Its own setting comes back at the end, even after a crash (at the next connection).
 - **Loading bar** at start with its steps: connecting, preparing the console, first picture.
 - **Corner indicator**: USB / Wi-Fi, quality and pictures per second in a small pill, faint until the mouse moves (`F` or *Info* hides it). Short messages appear there instead of over the picture.
-- **Lively buttons**: hover glow and shadow, pressed-in effect, a ripple where you click, smooth colour changes; the toolbar slides in and out.
+- **A livelier menu**: the choices are segmented rows with a gold pill that slides to your choice, the layout row opens and closes smoothly, the page slides in, fits small windows by scaling down, and pages fade from one to the other. Buttons glow on hover, press in, and ripple where you click; the toolbar slides in and out.
 
 ### Changed
 - Mode changes (screen, layout, full screen) are instant and animated: the pictures glide to their new place, a screen that appears fades in, with no black screen.
 - The picture starts sooner: sound, control and screen off start in the background instead of before the picture, and the screens of the console are read once per connection.
 - Sound or control changes no longer restart the picture.
+- Less work on the console: the shared clipboard is checked once a second instead of twice.
+- Fewer hidden processes on the PC: the USB check every 2 s asks the adb server directly instead of starting `adb.exe` each time, which antivirus behaviour checks can find suspicious. The package is built without UPX packing and comes with `SHA256SUMS.txt`.
 
 ### Fixed
 - The bottom screen could be shown very small or out of shape after a mode change: the layout was computed from the displayed picture's size instead of the console's. The last picture is now resized at once on every change of mode, window or full screen.

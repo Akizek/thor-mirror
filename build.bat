@@ -12,7 +12,7 @@ python -m pip install --upgrade -r requirements.txt pyinstaller
 if errorlevel 1 goto :failed
 
 echo [2/4] Building ThorMirror.exe...
-python -m PyInstaller --noconfirm --clean --windowed --name ThorMirror --collect-binaries av --collect-submodules av --collect-data _sounddevice_data --icon docs\icon.ico --add-data "docs\icon-64.png;docs" thor_mirror.py
+python -m PyInstaller --noconfirm --clean --windowed --noupx --name ThorMirror --collect-binaries av --collect-submodules av --collect-data _sounddevice_data --icon docs\icon.ico --add-data "docs\icon-64.png;docs" thor_mirror.py
 if errorlevel 1 goto :failed
 
 echo [3/4] Downloading adb (Android SDK Platform Tools)...
