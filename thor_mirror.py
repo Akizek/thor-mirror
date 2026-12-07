@@ -385,6 +385,21 @@ class Pairer:
     def stop(self):
         self.alive = False
 
+    def connect_to(self, address):
+        """After pairing: connects to the address typed by the user."""
+        def work():
+            self.state, self.status = "connecting", "Connecting..."
+            out = adb("connect", address, timeout=10)
+            log(f"Connecting to {address}: {out.strip()}")
+            if "connected to" in out and "cannot" not in out:
+                self.serial = address
+                self.state, self.status = "done", "Connected without a cable! You can start."
+            else:
+                self.state = "need_address"
+                self.status = ("Not connected. Check the IP address & Port at the top of the "
+                               "Wireless debugging screen (not the pairing one).")
+        threading.Thread(target=work, daemon=True).start()
+
     def _run(self):
         try:
             target = self.address
@@ -433,9 +448,11 @@ class Pairer:
                 self.state, self.status = "done", "Connected without a cable! You can start."
                 log(f"Wireless debugging: connected to {self.serial}")
             else:
-                self.state = "failed"
-                self.status = ("Paired, but not connected yet. Keep Wireless debugging on "
-                               "and click Start: Thor Mirror will find the console.")
+                # not found on the network: the user types the address shown
+                # at the top of the Wireless debugging screen
+                self.state = "need_address"
+                self.status = ("Paired! Now type the IP address & Port shown at the top of "
+                               "the Wireless debugging screen, then click Connect.")
         except Exception as exc:
             log(f"Pairing: {exc}")
             self.state, self.status = "failed", "Pairing failed. Details in thor_mirror.log"
@@ -1634,8 +1651,37 @@ FR = {
     "Something went wrong. Report it on GitHub (menu > Report a bug).":
         "Un problème est survenu. Signale-le sur GitHub (menu > Signaler un bug).",
     "Click anywhere to close this help.": "Clique n'importe où pour fermer l'aide.",
-    "No cable? Pair": "Sans câble ? Associer",
+    "Without a cable": "Sans câble",
     "Back": "Retour",
+    "Settings > System > Developer options > Wireless debugging: turn it on, "
+    "then tap it to open it. Same Wi-Fi as this PC.":
+        "Paramètres > Système > Options pour les développeurs > Débogage sans fil : "
+        "active-le, puis touche-le pour l'ouvrir. Même Wi-Fi que ce PC.",
+    "Tap Pair device with pairing code, and type the 6-digit code here.":
+        "Touche « Associer l'appareil avec un code d'association », et tape ici le code "
+        "à 6 chiffres.",
+    "Console found on the network ({a}).": "Console trouvée sur le réseau ({a}).",
+    "Looking for the console's pairing screen on the network...":
+        "Recherche de l'écran d'association de la console sur le réseau...",
+    "IP address & Port (top of the Wireless debugging screen)":
+        "Adresse IP et port (en haut de l'écran Débogage sans fil)",
+    "IP address & Port shown under the code (only if not found)":
+        "Adresse IP et port affichés sous le code (seulement si non trouvée)",
+    "Connect": "Connecter",
+    "Hide the QR code": "Cacher le code QR",
+    "Device with a camera? QR code": "Appareil avec caméra ? Code QR",
+    "Pair device with QR code": "Associer avec un code QR",
+    "Paired! Now type the IP address & Port shown at the top of the Wireless debugging "
+    "screen, then click Connect.":
+        "Associée ! Tape maintenant l'adresse IP et le port affichés en haut de l'écran "
+        "Débogage sans fil, puis clique sur Connecter.",
+    "Not connected. Check the IP address & Port at the top of the Wireless debugging "
+    "screen (not the pairing one).":
+        "Pas connectée. Vérifie l'adresse IP et le port en haut de l'écran Débogage sans fil "
+        "(pas ceux de l'association).",
+    "Type the IP address & Port shown at the top of Wireless debugging":
+        "Tape l'adresse IP et le port affichés en haut de Débogage sans fil",
+
     "Connect without a cable": "Se connecter sans câble",
     "On the console: Settings > About > tap Build number 7 times (only once).":
         "Sur la console : Paramètres > À propos > touche 7 fois Numéro de build (une seule fois).",
@@ -1867,6 +1913,19 @@ class Anim:
             del self.values[key]
 
 
+def gradient_rect(surface, rect, top, bottom, radius):
+    """A rounded rectangle filled with a vertical gradient."""
+    rect = pygame.Rect(rect)
+    layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+    for row in range(rect.h):
+        pygame.draw.line(layer, mix(top, bottom, row / max(1, rect.h - 1)), (0, row),
+                         (rect.w, row))
+    mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+    pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
+    layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+    surface.blit(layer, rect.topleft)
+
+
 class Button:
     def __init__(self, rect, text, action, selected=False, kind="normal", enabled=True,
                  dot=None, key=None):
@@ -1882,10 +1941,84 @@ class Button:
         # "Quality: Smooth" -> "Quality: Balanced"), for its animations.
         self.key = key or text.split(":")[0]
 
+    def draw_hero(self, surface, font, hover, anim, ripples, held):
+        """The big buttons of the menu (Start, Connect without a cable):
+        a gradient, a soft glow, an icon, and a shine that sweeps across."""
+        h = anim.go(("hover", self.key), 1.0 if hover else 0.0, 14)
+        press = anim.go(("press", self.key), 1.0 if (hover and held) else 0.0, 30)
+        if self.kind == "hero":
+            top, bottom, glow_color = (82, 206, 128), (34, 140, 82), (70, 200, 120)
+        else:
+            top, bottom, glow_color = (96, 176, 246), (46, 112, 200), (90, 170, 240)
+        if not self.enabled:
+            top, bottom = (60, 60, 70), (44, 44, 52)
+        top = mix(top, (255, 255, 255), 0.12 * h)
+        rect = self.rect.inflate(-int(self.rect.w * 0.02 * press), -int(self.rect.h * 0.06 * press))
+        rect.y += int(2 * press)
+        radius = min(18, rect.h // 2)
+        # glow under the button, stronger on hover
+        glow = pygame.Surface((rect.w + 30, rect.h + 30), pygame.SRCALPHA)
+        pygame.draw.rect(glow, (*glow_color, int(18 + 40 * h)), glow.get_rect(),
+                         border_radius=radius + 12)
+        surface.blit(glow, (rect.x - 15, rect.y - 11))
+        gradient_rect(surface, rect, top, bottom, radius)
+        # light line along the top edge
+        pygame.draw.rect(surface, mix(top, (255, 255, 255), 0.45),
+                         (rect.x + radius, rect.y + 1, rect.w - 2 * radius, 2), border_radius=1)
+        # a shine that sweeps across every few seconds
+        now = time.monotonic()
+        phase = (now % 3.2) / 1.1
+        if phase < 1 and self.enabled:
+            shine = pygame.Surface((rect.h, rect.h), pygame.SRCALPHA)
+            for i in range(rect.h):
+                a = int(55 * (1 - abs(i - rect.h / 2) / (rect.h / 2)))
+                pygame.draw.line(shine, (255, 255, 255, a), (i, 0), (i, rect.h))
+            clip = surface.get_clip()
+            surface.set_clip(rect.inflate(-6, -6))
+            surface.blit(shine, (rect.x - rect.h + int((rect.w + rect.h) * ease(phase)), rect.y))
+            surface.set_clip(clip)
+        anim.moving = True
+        # icon + text
+        label = font.render(self.text, True, (255, 255, 255))
+        icon = rect.h * 0.30
+        total = label.get_width() + icon * 2.2
+        left = rect.centerx - total / 2
+        cy = rect.centery
+        if self.kind == "hero":                     # play triangle
+            points = [(left, cy - icon * 0.75), (left, cy + icon * 0.75), (left + icon * 1.3, cy)]
+            pygame.draw.polygon(surface, (255, 255, 255), points)
+        else:                                       # Wi-Fi arcs
+            cx = left + icon * 0.7
+            for i, r in enumerate((icon * 0.45, icon * 0.9, icon * 1.35)):
+                arc = pygame.Rect(0, 0, int(r * 2), int(r * 2))
+                arc.center = (int(cx), int(cy + icon * 0.6))
+                pygame.draw.arc(surface, (255, 255, 255), arc, 0.9, 2.25, 3)
+            pygame.draw.circle(surface, (255, 255, 255), (int(cx), int(cy + icon * 0.5)), 3)
+        shadow = font.render(self.text, True, (0, 0, 0))
+        shadow.set_alpha(70)
+        surface.blit(shadow, (left + icon * 2.2 + 1, cy - label.get_height() // 2 + 2))
+        surface.blit(label, (left + icon * 2.2, cy - label.get_height() // 2))
+        for key, pos, start in ripples:
+            if key != self.key:
+                continue
+            progress = (now - start) / 0.45
+            if 0 <= progress < 1:
+                layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+                pygame.draw.circle(layer, (255, 255, 255, int(70 * (1 - progress))),
+                                   (pos[0] - rect.x, pos[1] - rect.y),
+                                   int(rect.w * (0.1 + 0.9 * ease(progress))))
+                mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+                pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
+                layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+                surface.blit(layer, rect.topleft)
+
     def draw(self, surface, font, mouse, anim=None, ripples=(), held=False):
         hover = self.enabled and self.rect.collidepoint(mouse)
         if anim is None:
             anim = Anim()
+        if self.kind in ("hero", "hero2"):
+            self.draw_hero(surface, font, hover, anim, ripples, held)
+            return
         h = anim.go(("hover", self.key), 1.0 if hover else 0.0, 18)
         sel = anim.go(("sel", self.key), 1.0 if self.selected else 0.0, 12)
         press = anim.go(("press", self.key), 1.0 if (hover and held) else 0.0, 30)
@@ -2047,6 +2180,8 @@ class Mirror:
         self.pair_qr_image = None
         self.pair_fields = {"code": "", "addr": ""}
         self.pair_focus = "code"
+        self.pair_found = None
+        self.show_qr = False
         self.home_since = time.monotonic()  # the menu slides in
         self.home_map = (1.0, 0, 0)     # menu page: scale and position
         self.home_height = 900
@@ -2083,9 +2218,12 @@ class Mirror:
                 ratio = 1920 / 2075 if self.layout == "stacked" else 3118 / 1080
         self.window_size = initial_window_size(self.settings.get("window"), ratio)
         self.window = pygame.display.set_mode(self.window_size, pygame.RESIZABLE)
-        self.title_font = pygame.font.SysFont("segoeui,arial", 34, bold=True)
-        self.font = pygame.font.SysFont("segoeui,arial", 22)
-        self.small = pygame.font.SysFont("segoeui,arial", 18)
+        # Segoe UI Semibold reads better than the thin regular weight on
+        # dark backgrounds; Arial where it is missing.
+        names = "segoeuisemibold,segoeui,arial"
+        self.title_font = pygame.font.SysFont("segoeuibold,segoeui,arial", 36, bold=True)
+        self.font = pygame.font.SysFont(names, 23)
+        self.small = pygame.font.SysFont(names, 19)
         threading.Thread(target=self._watch_usb, daemon=True).start()
         threading.Thread(target=self._check_update, daemon=True).start()
         if self.state == "mirror":
@@ -2873,29 +3011,27 @@ class Mirror:
             y += hint(tr("thor-mirror-server.jar is missing: sound on the PC, control and "
                          "the console screen options will not work."), x, y, width, BAD) + 10
 
-        # Start: breathes gently when the console is ready on USB
-        start = Button((x, y, width, 64), tr("Start"), self.start_mirror, kind="go",
-                       enabled=not self.busy)
-        start.key = "Start"
-        if self.usb and not self.busy:
-            glow_level = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 120).x
-            glow = pygame.Surface((width + 24, 88), pygame.SRCALPHA)
-            pygame.draw.rect(glow, (*GO_HOVER, int(28 + 40 * glow_level)), glow.get_rect(),
-                             border_radius=20)
-            page.blit(glow, (x - 12, y - 12))
-        buttons.append(start)
+        # The two big buttons: Start, and Connect without a cable
+        y += 6
+        start_w = int(width * 0.62)
+        start = Button((x, y, start_w, 72), tr("Start"), self.start_mirror, kind="hero",
+                       enabled=not self.busy, key="Start")
+        pair = Button((x + start_w + 16, y, width - start_w - 16, 72),
+                      tr("Without a cable"), self.open_pair, kind="hero2",
+                      enabled=not self.busy, key="Pair")
         start.draw(page, self.title_font, mouse, self.anim, self.ripples, held)
-        y += 80
+        pair.draw(page, self.font, mouse, self.anim, self.ripples, held)
+        buttons += [start, pair]
+        y += 94
 
-        small_items = [(tr("No cable? Pair"), self.open_pair, False),
-                       (tr("Show the screens"), self.list_screens_task, False),
+        small_items = [(tr("Show the screens"), self.list_screens_task, False),
                        (tr("Open the folder"), self.open_folder, False),
                        (tr("Help"), self.toggle_help, self.show_help),
                        (tr("Report a bug"), lambda: open_url(ISSUES_URL), False)]
         if not FROZEN and os.name == "nt":
             small_items.append((tr("Build console part"), self.build_server_task, False))
             small_items.append((tr("Build the .exe"), self.build_exe_task, False))
-        row = row_of_buttons(x, y, width, 40, small_items)
+        row = row_of_buttons(x, y, width, 44, small_items)
         for button in row:
             button.enabled = not self.busy
             button.draw(page, self.small, mouse, self.anim, self.ripples, held)
@@ -2930,15 +3066,38 @@ class Mirror:
         self.pair_fields = {"code": "", "addr": ""}
         self.pair_focus = "code"
         self.pair_code = None
+        self.pair_found = None
+        self.show_qr = False
+        self.pair_qr = None
         self.pair_qr_name = "thor-mirror-" + secrets.token_hex(3)
         self.pair_qr_pass = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789")
                                     for _ in range(10))
-        self.pair_qr = Pairer("qr", self.pair_qr_pass, name=self.pair_qr_name)
         self.pair_qr_image = None
+        self.dirty = True
+        threading.Thread(target=self._scan_pairing, daemon=True).start()
+
+    def _scan_pairing(self):
+        """Background, while the page is open: is the console's pairing
+        screen visible on the network? (Shown on the page.)"""
+        while self.state == "pair":
+            found = None
+            for name, kind, address in mdns_services():
+                if kind == "pairing" and not name.startswith("thor-mirror-"):
+                    found = address
+                    break
+            if found != self.pair_found:
+                self.pair_found = found
+                self.dirty = True
+            time.sleep(2)
+
+    def toggle_qr(self):
+        self.show_qr = not self.show_qr
+        if self.show_qr and self.pair_qr is None:
+            self.pair_qr = Pairer("qr", self.pair_qr_pass, name=self.pair_qr_name)
         self.dirty = True
 
     def close_pair(self):
-        for pairer in (getattr(self, "pair_qr", None), getattr(self, "pair_code", None)):
+        for pairer in (self.pair_qr, self.pair_code):
             if pairer:
                 pairer.stop()
         self.pair_qr = self.pair_code = None
@@ -2947,21 +3106,29 @@ class Mirror:
         self.dirty = True
 
     def start_code_pair(self):
-        code = self.pair_fields["code"]
-        if len(code) != 6:
-            self.toast("Type the 6 digits shown on the console")
-            return
         addr = self.pair_fields["addr"].strip() or None
         if addr and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+:\d+", addr):
             self.toast("The address looks like 192.168.1.20:37123")
             return
+        # paired already, but not connected: this address is the one to connect to
+        if self.pair_code and self.pair_code.state == "need_address":
+            if not addr:
+                self.toast("Type the IP address & Port shown at the top of Wireless debugging")
+                return
+            self.pair_code.connect_to(addr)
+            return
+        code = self.pair_fields["code"]
+        if len(code) != 6:
+            self.toast("Type the 6 digits shown on the console")
+            return
         if self.pair_code:
             self.pair_code.stop()
-        self.pair_code = Pairer("code", code, address=addr, minutes=1)
+        self.pair_code = Pairer("code", code, address=addr or self.pair_found, minutes=1)
+        self.pair_fields["addr"] = ""
         self.dirty = True
 
     def pair_key(self, event):
-        """Typing in the pairing page."""
+        """Typing in the pairing page. Six digits typed: pairs by itself."""
         if event.key == pygame.K_ESCAPE:
             self.close_pair()
             return
@@ -2974,19 +3141,24 @@ class Mirror:
             self.pair_fields[field] = self.pair_fields[field][:-1]
         elif event.key == pygame.K_v and event.mod & pygame.KMOD_CTRL:
             text = (get_pc_clipboard() or "").strip()
+            if self.pair_focus == "code":
+                text = "".join(c for c in text if c.isdigit())[:6 - len(self.pair_fields["code"])]
             self.pair_fields[self.pair_focus] += text
         else:
             char = event.unicode
             if self.pair_focus == "code" and char.isdigit() and len(self.pair_fields["code"]) < 6:
                 self.pair_fields["code"] += char
+                if len(self.pair_fields["code"]) == 6 and (
+                        self.pair_found or self.pair_fields["addr"]):
+                    self.start_code_pair()
             elif self.pair_focus == "addr" and (char.isdigit() or char in ".:") \
                     and len(self.pair_fields["addr"]) < 21:
                 self.pair_fields["addr"] += char
         self.dirty = True
 
     def qr_surface(self, size):
-        """The QR code to scan on the console: WIFI:T:ADB;S:name;P:password;;"""
-        if self.pair_qr_image is None or self.pair_qr_image.get_width() != size:
+        """The QR code, for a device with a camera: WIFI:T:ADB;S:name;P:password;;"""
+        if self.pair_qr_image is None or self.pair_qr_image.get_width() > size:
             try:
                 import segno
                 text = f"WIFI:T:ADB;S:{self.pair_qr_name};P:{self.pair_qr_pass};;"
@@ -3010,110 +3182,131 @@ class Mirror:
         win_w, win_h = self.window.get_size()
         self.window.fill(BG)
         now = time.monotonic()
-        width = min(820, win_w - 40)
+        width = min(860, win_w - 40)
         x = (win_w - width) // 2
-        y = max(16, (win_h - 700) // 2)
+        y = max(16, (win_h - getattr(self, "pair_height", 700)) // 2)
+        top = y
         held = pygame.mouse.get_pressed()[0]
         buttons = []
-        back = Button((x, y, 110, 40), tr("Back"), self.close_pair, key="p:back")
-        back.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+        back = Button((x, y + 2, 120, 44), tr("Back"), self.close_pair, key="p:back")
+        back.draw(self.window, self.font, mouse, self.anim, self.ripples, held)
         buttons.append(back)
         title = self.title_font.render(tr("Connect without a cable"), True, TEXT)
-        self.window.blit(title, (x + 130, y))
-        y += 60
+        self.window.blit(title, (x + 140, y))
+        y += 66
 
+        main_w = width if not self.show_qr else width - 300
         steps = [tr("On the console: Settings > About > tap Build number 7 times (only once)."),
-                 tr("Settings > System > Developer options > Wireless debugging: turn it on. "
-                    "The console and this PC must be on the same Wi-Fi."),
-                 tr("Tap Pair device with QR code and scan this code, or tap Pair device "
-                    "with pairing code and type the 6 digits here.")]
+                 tr("Settings > System > Developer options > Wireless debugging: turn it on, "
+                    "then tap it to open it. Same Wi-Fi as this PC."),
+                 tr("Tap Pair device with pairing code, and type the 6-digit code here.")]
         for i, step in enumerate(steps):
-            pygame.draw.circle(self.window, ACCENT, (x + 14, y + 12), 13)
-            number = self.small.render(str(i + 1), True, ACCENT_TEXT)
-            self.window.blit(number, number.get_rect(center=(x + 14, y + 12)))
-            for line in self.wrap(step, self.small, width - 40):
-                self.window.blit(self.small.render(line, True, TEXT), (x + 38, y + 1))
-                y += 23
-            y += 10
+            pygame.draw.circle(self.window, ACCENT, (x + 15, y + 14), 15)
+            number = self.font.render(str(i + 1), True, ACCENT_TEXT)
+            self.window.blit(number, number.get_rect(center=(x + 15, y + 14)))
+            for line in self.wrap(step, self.font, main_w - 50):
+                self.window.blit(self.font.render(line, True, TEXT), (x + 44, y))
+                y += 30
+            y += 12
         y += 6
 
-        # Left: the QR code. Right: the 6-digit code.
-        qr_size = min(260, (width - 40) // 2 - 20)
-        image = self.qr_surface(qr_size)
-        qr_rect = image.get_rect(topleft=(x, y))
-        pygame.draw.rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
-        self.window.blit(image, qr_rect)
-        caption = self.small.render(tr("Scan with the console"), True, MUTED)
-        self.window.blit(caption, caption.get_rect(midtop=(qr_rect.centerx, qr_rect.bottom + 14)))
-
-        col = x + qr_rect.w + 50
-        col_w = width - (col - x)
-        self.window.blit(self.font.render(tr("6-digit code"), True, (200, 200, 212)), (col, y))
-        fields = []
-        fy = y + 34
-        # six boxes for the code
-        box_w = min(52, (col_w - 50) // 6)
+        # The six digits, big
         code = self.pair_fields["code"]
+        box_w = min(70, (main_w - 5 * 12) // 6)
         for i in range(6):
-            box = pygame.Rect(col + i * (box_w + 8), fy, box_w, 58)
+            box = pygame.Rect(x + i * (box_w + 12), y, box_w, 80)
             focus = self.pair_focus == "code" and i == min(len(code), 5)
-            pygame.draw.rect(self.window, (40, 40, 50), box, border_radius=10)
-            pygame.draw.rect(self.window, ACCENT if focus else (70, 70, 84), box,
-                             width=2, border_radius=10)
+            pygame.draw.rect(self.window, (38, 38, 48), box, border_radius=12)
+            pygame.draw.rect(self.window, ACCENT if focus else (74, 74, 90), box,
+                             width=3 if focus else 2, border_radius=12)
             if i < len(code):
                 digit = self.title_font.render(code[i], True, TEXT)
                 self.window.blit(digit, digit.get_rect(center=box.center))
-        fields.append(("code", pygame.Rect(col, fy, 6 * (box_w + 8), 58)))
-        fy += 76
-        self.window.blit(self.small.render(tr("Address (only if not found by itself)"),
-                                           True, MUTED), (col, fy))
-        fy += 26
-        addr_box = pygame.Rect(col, fy, min(300, col_w), 42)
-        pygame.draw.rect(self.window, (40, 40, 50), addr_box, border_radius=10)
-        pygame.draw.rect(self.window, ACCENT if self.pair_focus == "addr" else (70, 70, 84),
+            elif focus and int(now * 2) % 2 == 0:
+                pygame.draw.line(self.window, ACCENT, (box.centerx, box.y + 22),
+                                 (box.centerx, box.bottom - 22), 3)
+        code_rect = pygame.Rect(x, y, 6 * (box_w + 12), 80)
+        y += 96
+
+        # Found on the network?
+        if self.pair_found:
+            dot, text = GOOD, tr("Console found on the network ({a}).").format(a=self.pair_found)
+        else:
+            dot, text = MUTED, tr("Looking for the console's pairing screen on the network...")
+        pygame.draw.circle(self.window, dot, (x + 8, y + 13), 7)
+        for line in self.wrap(text, self.small, main_w - 30):
+            self.window.blit(self.small.render(line, True, dot if self.pair_found else MUTED),
+                             (x + 24, y + 1))
+            y += 24
+        y += 10
+
+        # The address, when it is not found by itself (or to connect after pairing)
+        need_address = self.pair_code is not None and self.pair_code.state == "need_address"
+        label = tr("IP address & Port (top of the Wireless debugging screen)") if need_address \
+            else tr("IP address & Port shown under the code (only if not found)")
+        self.window.blit(self.small.render(label, True, ACCENT if need_address else MUTED), (x, y))
+        y += 28
+        addr_box = pygame.Rect(x, y, min(340, main_w), 48)
+        pygame.draw.rect(self.window, (38, 38, 48), addr_box, border_radius=10)
+        pygame.draw.rect(self.window, ACCENT if self.pair_focus == "addr" else (74, 74, 90),
                          addr_box, width=2, border_radius=10)
-        addr = self.pair_fields["addr"] or ""
-        shown = addr or "192.168.1.20:37123"
+        addr = self.pair_fields["addr"]
         cursor = "|" if self.pair_focus == "addr" and int(now * 2) % 2 == 0 else ""
-        self.window.blit(self.font.render(shown + (cursor if addr else ""), True,
-                                          TEXT if addr else (90, 90, 102)),
-                         (addr_box.x + 12, addr_box.y + 8))
-        fields.append(("addr", addr_box))
-        fy += 58
-        pair = Button((col, fy, min(300, col_w), 50), tr("Pair"), self.start_code_pair,
-                      kind="go", key="p:pair")
-        pair.draw(self.window, self.font, mouse, self.anim, self.ripples, held)
+        shown = self.font.render((addr + cursor) if addr else "192.168.1.20:37123", True,
+                                 TEXT if addr else (92, 92, 106))
+        self.window.blit(shown, (addr_box.x + 14, addr_box.centery - shown.get_height() // 2))
+        y += 66
+
+        action = tr("Connect") if need_address else tr("Pair")
+        pair = Button((x, y, min(420, main_w), 64), action, self.start_code_pair, kind="hero2",
+                      key="p:pair")
+        pair.draw(self.window, self.title_font, mouse, self.anim, self.ripples, held)
         buttons.append(pair)
-        for name, rect in fields:
+        y += 84
+
+        for name, rect in (("code", code_rect), ("addr", addr_box)):
             def focus(name=name):
                 self.pair_focus = name
             buttons.append(Button(rect, "", focus, kind="ghost", key=f"p:{name}"))
 
         # Where it stands, colour coded
-        y = max(qr_rect.bottom + 50, fy + 70)
-        pairer = self.pair_code if self.pair_code else self.pair_qr
+        pairer = self.pair_code or (self.pair_qr if self.show_qr else None)
         if pairer:
             color = {"waiting": MUTED, "pairing": ACCENT, "connecting": ACCENT,
-                     "done": GOOD, "failed": BAD}[pairer.state]
+                     "need_address": ACCENT, "done": GOOD, "failed": BAD}[pairer.state]
+            text = tr(pairer.status)
             if pairer.state in ("waiting", "pairing", "connecting"):
-                dots = "." * (1 + int(now * 2.5) % 3)
-                text = tr(pairer.status).rstrip(".") + dots
-            else:
-                text = tr(pairer.status)
-            pygame.draw.circle(self.window, color, (x + 8, y + 12), 7)
+                text = text.rstrip(".") + "." * (1 + int(now * 2.5) % 3)
+            pygame.draw.circle(self.window, color, (x + 9, y + 15), 8)
             for line in self.wrap(text, self.font, width - 30):
-                self.window.blit(self.font.render(line, True, color), (x + 26, y))
-                y += 30
+                self.window.blit(self.font.render(line, True, color), (x + 28, y))
+                y += 32
             if pairer.state == "done":
-                go = Button((x, y + 10, width, 58), tr("Start"), self.pair_start, kind="go",
-                            key="p:start")
+                go = Button((x, y + 10, min(420, width), 68), tr("Start"), self.pair_start,
+                            kind="hero", key="p:start")
                 go.draw(self.window, self.title_font, mouse, self.anim, self.ripples, held)
                 buttons.append(go)
-            elif pairer is self.pair_qr and pairer.state == "failed":
-                again = Button((x, y + 10, 240, 44), tr("New QR code"), self.open_pair,
-                               key="p:again")
-                again.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
-                buttons.append(again)
+                y += 90
+
+        # A camera on the device? The QR code, on the side
+        qr_toggle = Button((x + width - 290, top + 66 if not self.show_qr else top + 66, 290, 40),
+                           tr("Hide the QR code") if self.show_qr
+                           else tr("Device with a camera? QR code"),
+                           self.toggle_qr, key="p:qr")
+        if not self.show_qr:
+            qr_toggle.rect.topleft = (x, y + 6)
+            y += 56
+        qr_toggle.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+        buttons.append(qr_toggle)
+        if self.show_qr:
+            image = self.qr_surface(260)
+            qr_rect = image.get_rect(topleft=(x + width - 275, top + 122))
+            pygame.draw.rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
+            self.window.blit(image, qr_rect)
+            caption = self.small.render(tr("Pair device with QR code"), True, MUTED)
+            self.window.blit(caption, caption.get_rect(midtop=(qr_rect.centerx,
+                                                               qr_rect.bottom + 14)))
+        self.pair_height = y - top + 10
         self.anim.moving = True                     # dots and cursor move
         self.buttons = buttons
 
@@ -3331,46 +3524,49 @@ class Mirror:
             return []
         items = self.dropdown_items(menu)
         item_h = 40
-        width = max(anchor.rect.w, max(self.small.size(t)[0] for t, _, _, _ in items) + 90)
+        width = max(anchor.rect.w, max(self.small.size(t)[0] for t, _, _, _ in items) + 96)
         x = min(max(8, anchor.rect.x), self.window.get_width() - width - 8)
         y = anchor.rect.bottom + 6
         opening = ease(min(1.0, (time.monotonic() - since) / 0.16))
         if opening < 1:
             self.anim.moving = True
         height = 8 + item_h * len(items)
-        panel = pygame.Surface((width, height), pygame.SRCALPHA)
-        pygame.draw.rect(panel, (24, 24, 30, 245), panel.get_rect(), border_radius=12)
-        pygame.draw.rect(panel, (70, 70, 84, 255), panel.get_rect(), width=1, border_radius=12)
+        # Drawn straight on the window with solid colours: nothing of the
+        # picture shows through, whatever is under the mouse.
+        win = self.window
+        clip = win.get_clip()
+        win.set_clip(pygame.Rect(x - 4, y - 4, width + 8, int((height + 8) * opening)))
+        shadow = pygame.Surface((width + 16, height + 16), pygame.SRCALPHA)
+        pygame.draw.rect(shadow, (0, 0, 0, 120), shadow.get_rect(), border_radius=16)
+        win.blit(shadow, (x - 8, y - 4))
+        panel_rect = pygame.Rect(x, y, width, height)
+        pygame.draw.rect(win, (26, 26, 33), panel_rect, border_radius=12)
+        pygame.draw.rect(win, (78, 78, 94), panel_rect, width=1, border_radius=12)
         buttons = []
         for i, (text, action, chosen, dot) in enumerate(items):
-            row = pygame.Rect(4, 4 + i * item_h, width - 8, item_h)
-            screen_row = row.move(x, y)
-            hover = self.anim.go(("dd", menu, i), 1.0 if screen_row.collidepoint(mouse) else 0.0, 20)
+            row = pygame.Rect(x + 4, y + 4 + i * item_h, width - 8, item_h)
+            hover = self.anim.go(("dd", menu, i), 1.0 if row.collidepoint(mouse) else 0.0, 20)
+            base = (26, 26, 33)
             if chosen:
-                pygame.draw.rect(panel, (*ACCENT, 60), row, border_radius=9)
-            if hover > 0.01:
-                pygame.draw.rect(panel, (255, 255, 255, int(28 * hover + (12 if held else 0))),
-                                 row, border_radius=9)
+                base = mix(base, ACCENT, 0.22)
+            fill = mix(base, (255, 255, 255), 0.10 * hover + (0.05 if held and hover > 0.5 else 0))
+            if chosen or hover > 0.01:
+                pygame.draw.rect(win, fill, row, border_radius=9)
             left = row.x + 14
             if dot:
-                pygame.draw.circle(panel, dot, (left + 5, row.centery), 6)
+                pygame.draw.circle(win, dot, (left + 6, row.centery), 6)
             label = self.small.render(text, True, ACCENT if chosen else TEXT)
-            panel.blit(label, (left + 20, row.centery - label.get_height() // 2))
+            win.blit(label, (left + 22, row.centery - label.get_height() // 2))
             if chosen:                               # a check mark
                 cx, cy = row.right - 20, row.centery
-                pygame.draw.lines(panel, ACCENT, False,
+                pygame.draw.lines(win, ACCENT, False,
                                   [(cx - 6, cy), (cx - 2, cy + 4), (cx + 6, cy - 5)], 3)
 
             def choose(action=action):
                 self.dropdown = None
                 action()
-            button = Button(screen_row, text, choose, kind="ghost", key=f"dd:{menu}:{i}")
-            buttons.append(button)
-        # opens with a quick unfold from the button
-        shown_h = max(1, int(height * opening))
-        part = panel.subsurface((0, 0, width, shown_h)).copy()
-        part.set_alpha(int(255 * opening))
-        self.window.blit(part, (x, y))
+            buttons.append(Button(row, text, choose, kind="ghost", key=f"dd:{menu}:{i}"))
+        win.set_clip(clip)
         return buttons
 
     def shown_boxes(self, targets):
@@ -3847,7 +4043,7 @@ class Mirror:
         size = max(9, int(size))
         font = self.pad_fonts.get(size)
         if font is None:
-            font = pygame.font.SysFont("segoeui,arial", size, bold=True)
+            font = pygame.font.SysFont("segoeuibold,segoeui,arial", size, bold=True)
             self.pad_fonts[size] = font
         return font
 

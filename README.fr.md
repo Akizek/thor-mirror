@@ -46,7 +46,7 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 1. Va dans [**Releases**](../../releases) et télécharge **`ThorMirror-Setup-v….exe`**.
 2. Lance-le : Thor Mirror s'installe pour ton compte (sans droits administrateur), avec un **raccourci sur le bureau** et une entrée dans le menu Démarrer. Tout est dedans : ni Python ni adb à installer. Pour mettre à jour, lance le nouvel installateur : tes réglages sont gardés.
 
-**Pas de câble ?** Sur Android 11+, clique sur **Sans câble ? Associer** dans le menu, active le *Débogage sans fil* sur la console (même Wi-Fi que le PC), puis scanne le code QR ou tape le code à 6 chiffres. À faire une fois : ensuite Thor Mirror retrouve la console tout seul.
+**Pas de câble ?** Sur Android 11+, clique sur **Sans câble** dans le menu, active le *Débogage sans fil* sur la console (même Wi-Fi que le PC), touche *Associer l'appareil avec un code d'association* et tape le code à 6 chiffres dans Thor Mirror (pas besoin de caméra ; un code QR existe aussi pour les appareils qui en ont une). À faire une fois : ensuite Thor Mirror retrouve la console tout seul.
 
 Tu préfères sans installation ? Prends **`ThorMirror-…-windows.zip`** et décompresse-le où tu veux.
 
