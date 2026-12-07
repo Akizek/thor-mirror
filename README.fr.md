@@ -19,6 +19,13 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 > [!NOTE]
 > **Surtout testé sur l'AYN Thor** (Snapdragon 8 Gen 2, Android 13). Les autres consoles Android devraient marcher mais n'ont pas encore été testées : [raconte-nous](../../issues/new/choose).
 
+<p align="center">
+  <img src="docs/screenshots/fr/home.png" width="32%" alt="Le menu">
+  <img src="docs/screenshots/fr/thor-view.png" width="32%" alt="Les deux écrans en vue Thor">
+  <img src="docs/screenshots/fr/wireless.png" width="32%" alt="Connexion sans câble avec le code à 6 chiffres">
+</p>
+<p align="center"><sub>Le menu · Les deux écrans en vue Thor (image de démo inventée) · Connexion sans câble</sub></p>
+
 ## Fonctions
 
 | | |

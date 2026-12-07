@@ -24,15 +24,12 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
 > [!NOTE]
 > **Mainly tested on the AYN Thor** (Snapdragon 8 Gen 2, Android 13). Other Android devices should work but are not tested yet: [tell us how it goes](../../issues/new/choose).
 
-<!--
-Screenshots: add your own pictures to docs/screenshots/ (use a plain wallpaper,
-not copyrighted art), then remove this comment block:
-
 <p align="center">
-  <img src="docs/screenshots/menu.png" width="45%" alt="The menu">
-  <img src="docs/screenshots/both-screens.png" width="45%" alt="Both screens">
+  <img src="docs/screenshots/en/home.png" width="32%" alt="The menu">
+  <img src="docs/screenshots/en/thor-view.png" width="32%" alt="Mirroring both screens in Thor view">
+  <img src="docs/screenshots/en/wireless.png" width="32%" alt="Connect without a cable with the 6-digit code">
 </p>
--->
+<p align="center"><sub>The menu · Both screens in Thor view (made-up demo picture) · Connect without a cable</sub></p>
 
 ## Features
 
