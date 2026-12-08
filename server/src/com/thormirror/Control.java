@@ -318,12 +318,23 @@ final class Control {
         return padDevice;
     }
 
+    private static int padLogged;
+
+    /** Like a real gamepad: no screen given (Android sends it to the app that
+     *  has the focus), source gamepad + keyboard, the console's pad device. */
     private static void padKey(int[] displays, int action, int screen, int keycode) {
         long now = SystemClock.uptimeMillis();
+        int device = padDeviceId();
         KeyEvent event = new KeyEvent(now, now,
                 action == 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
-                keycode, 0, 0, padDeviceId(), 0, 0, InputDevice.SOURCE_GAMEPAD);
-        inject(event, displayFor(displays, screen));
+                keycode, 0, 0, device, 0, 0,
+                InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_KEYBOARD);
+        boolean done = injectFocused(event);
+        if (padLogged < 6) {
+            padLogged++;
+            System.out.println("INFO pad key " + keycode + (action == 0 ? " down" : " up")
+                    + " device " + device + (done ? "" : " NOT injected"));
+        }
     }
 
     private static void padAxes(int[] displays, int screen, float[] axes) {
@@ -346,8 +357,19 @@ final class Control {
         MotionEvent event = MotionEvent.obtain(padDown, now, MotionEvent.ACTION_MOVE, 1,
                 props, coords, 0, 0, 1f, 1f, padDeviceId(), 0,
                 InputDevice.SOURCE_JOYSTICK, 0);
-        inject(event, displayFor(displays, screen));
+        injectFocused(event);
         event.recycle();
+    }
+
+    /** Injects without a screen id: goes where a real gamepad's events go. */
+    private static boolean injectFocused(InputEvent event) {
+        try {
+            Object result = injectMethod.invoke(inputManager, event, INJECT_ASYNC);
+            return !(result instanceof Boolean) || (Boolean) result;
+        } catch (Exception e) {
+            System.out.println("INFO inject failed: " + Server.describe(e));
+            return false;
+        }
     }
 
     private static void inject(InputEvent event, int displayId) {

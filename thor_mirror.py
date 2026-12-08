@@ -2059,6 +2059,11 @@ FR = {
     "Opening {name}...": "Ouverture de {name}...",
     "Could not open {name}": "Impossible d'ouvrir {name}",
     "Apps": "Applis",
+    "More": "Plus",
+    "Gamepad: waiting for the control of the console...":
+        "Manette : en attente du contrôle de la console...",
+    "Refresh rate, sound, control, console screen...":
+        "Fréquence, son, contrôle, écran de la console...",
     "Type to search": "Tape pour chercher",
     "Games": "Jeux",
     "All": "Tout",
@@ -2873,7 +2878,7 @@ class Button:
         icon_size = int(min(22, rect.h * 0.5))
         room = rect.w - 12 - (16 if self.dot else 0) - (14 if self.menu else 0) \
             - (icon_size + 8 if self.icon else 0)
-        if font.size(text)[0] > room:
+        if text and font.size(text)[0] > room:
             while len(text) > 1 and font.size(text + "...")[0] > room:
                 text = text[:-1]
             text = text.rstrip() + "..."
@@ -3037,6 +3042,7 @@ class Mirror:
                     self.pad_keys[name] = scan
         self.pad_names = dict(self.settings.get("pad_names") or {})
         self.pad_down = set()
+        self.pad_logged = 0
         self.pad_setup = None           # the gamepad keys panel, when open
         # app launcher
         self.apps_open = False
@@ -4973,49 +4979,33 @@ class Mirror:
         a colour dot for the colour code, on two rows if the window is narrow."""
         win_w = self.window.get_width()
         # (text, action, selected, dot, key)
+        # Only what is used while playing; the rest is in the "More" list.
+        screen_text = tr({"main": "Main screen", "bottom": "Bottom screen",
+                          "both": "Both screens"}.get(self.screen_choice, "Main screen"))
         items = [(tr("Menu"), self.go_home, False, None, "t:menu"),
-                 (tr({"main": "Main screen", "bottom": "Bottom screen",
-                      "both": "Both screens"}.get(self.screen_choice, "Main screen")),
-                  "screen", False, None, "t:screen")]
-        if self.screen_choice == "both":
-            items.append((tr({"stacked": "Stacked", "side": "Side by side",
-                              "thor": "Thor view"}[self.layout]),
-                          "layout", False, None, "t:layout"))
-            if self.layout == "thor":
-                items.append((tr("Set up buttons"), self.start_teach, bool(self.teach),
-                              None, "t:teach"))
-        items += [(tr(QUALITIES[self.quality][0]), "quality", False,
-                   QUALITY_COLORS[self.quality], "t:quality"),
-                  (f"{self.refresh} Hz", "refresh", False,
-                   REFRESH_COLORS[self.refresh], "t:hz"),
-                  (f"{tr('Sound')}: {tr({'console': 'Console', 'pc': 'PC', 'both': 'Both'}[self.sound])}",
-                   "sound", False, None, "t:sound"),
-                  (f"{tr('Control')}: {tr('On' if self.control else 'Off')}",
-                   "control", False,
-                   GOOD if self.control else None, "t:control"),
-                  (f"{tr('Screen')}: {screen_label(self.console_screen)}",
-                   "console", False,
-                   CONSOLE_SCREEN_COLORS[self.console_screen] if self.console_screen != "on"
-                   else None, "t:console"),
-                  (tr("Gamepad") if self.pad_mode else tr("Keyboard"), "pad", False,
-                   GOOD if self.pad_mode else None, "t:pad"),
-                  (tr("Apps"), self.open_apps, self.apps_open, None, "t:apps"),
-                  (tr("Window") if self.fullscreen else tr("Full screen"),
-                   self.toggle_fullscreen, False, None, "t:full"),
-                  ("", self.take_screenshot, False, None, "t:shot")]
+                 (screen_text, "screen", False, None, "t:screen"),
+                 (tr(QUALITIES[self.quality][0]), "quality", False,
+                  QUALITY_COLORS[self.quality], "t:quality"),
+                 (tr("Gamepad") if self.pad_mode else tr("Keyboard"), "pad", False,
+                  GOOD if self.pad_mode else None, "t:pad"),
+                 (tr("Apps"), self.open_apps, self.apps_open, None, "t:apps"),
+                 (tr("More"), "more", False, None, "t:more"),
+                 ("", self.take_screenshot, False, None, "t:shot")]
         if self.is_recording():
             seconds = int(time.monotonic() - self.record_since)
             items.append((f"{seconds // 60}:{seconds % 60:02d}", self.toggle_recording, False,
                           BAD, "t:rec"))
         else:
             items.append(("", self.toggle_recording, False, BAD, "t:rec"))
+        items.append(("", self.toggle_fullscreen, False, None, "t:full"))
         icons = {"t:menu": "menu", "t:full": "fullscreen", "t:shot": "camera",
-                 "t:pad": "gamepad", "t:apps": "grid",
+                 "t:pad": "gamepad", "t:apps": "grid", "t:more": "sliders",
                  "t:rec": "stop" if self.is_recording() else "record"}
         tips = {"t:shot": tr("Screenshot (F9)"),
                 "t:rec": tr("Stop the video (F10)") if self.is_recording()
                 else tr("Record a video (F10)"),
-                "t:full": "F11", "t:menu": "Esc",
+                "t:full": (tr("Window") if self.fullscreen else tr("Full screen")) + " (F11)",
+                "t:menu": "Esc", "t:more": tr("Refresh rate, sound, control, console screen..."),
                 "t:pad": tr("Play with the keyboard as a gamepad (F6)"),
                 "t:apps": tr("Open a game or an app of the console (F8)")}
         gap, height = 8, 40
@@ -5056,9 +5046,37 @@ class Mirror:
     def dropdown_items(self, menu):
         """[(label, action, chosen, colour dot)] for one toolbar list."""
         if menu == "screen":
-            return [(tr(name), (lambda c=c: self.show_screens(c)), self.screen_choice == c, None)
-                    for c, name in (("main", "Main screen"), ("bottom", "Bottom screen"),
-                                    ("both", "Both screens"))]
+            items = [(tr(name), (lambda c=c: self.show_screens(c)), self.screen_choice == c,
+                      None)
+                     for c, name in (("main", "Main screen"), ("bottom", "Bottom screen"),
+                                     ("both", "Both screens"))]
+            if self.screen_choice == "both":
+                items.append((tr("Layout"), None, False, None))
+                items += [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
+                          for c, name in (("stacked", "Stacked"), ("side", "Side by side"),
+                                          ("thor", "Thor view"))]
+                if self.layout == "thor":
+                    items.append((tr("Set up buttons"), self.start_teach, False, None))
+            return items
+        if menu == "more":
+            sound = {"console": "Console", "pc": "PC", "both": "Both"}
+            items = [(tr("Sound"), None, False, None)]
+            items += [(tr(sound[c]), (lambda c=c: self.set_sound(c)), self.sound == c, None)
+                      for c in ("console", "pc", "both")]
+            items.append((tr("Control from the PC"), None, False, None))
+            items += [(tr("Off"), lambda: self.set_control(False), not self.control, None),
+                      (tr("On"), lambda: self.set_control(True), self.control, GOOD)]
+            items.append((tr("Console screen"), None, False, None))
+            items += [(screen_label(m), (lambda m=m: self.set_console_screen(m)),
+                       self.console_screen == m,
+                       CONSOLE_SCREEN_COLORS[m] if m != "on" else None)
+                      for m in ("on", "dark", "off")]
+            items.append((tr("Console refresh rate"), None, False, None))
+            items += [("60 Hz", lambda: self.set_refresh(60), self.refresh == 60,
+                       REFRESH_COLORS[60]),
+                      ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120,
+                       REFRESH_COLORS[120])]
+            return items
         if menu == "layout":
             return [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
                     for c, name in (("stacked", "Stacked"), ("side", "Side by side"),
@@ -5111,14 +5129,26 @@ class Mirror:
             self.dropdown = None
             return []
         items = self.dropdown_items(menu)
-        item_h = 40
-        width = max(anchor.rect.w, max(self.small.size(t)[0] for t, _, _, _ in items) + 96)
-        x = min(max(8, anchor.rect.x), self.window.get_width() - width - 8)
+        item_h = 38 if len(items) > 8 else 40
+        col_w = max(self.small.size(t)[0] for t, _, _, _ in items) + 96
         y = anchor.rect.bottom + 6
+        # Too tall for the window: two columns, cut at a heading
+        places = [(0, i) for i in range(len(items))]
+        columns = 1
+        if y + 8 + item_h * len(items) > self.window.get_height() - 8:
+            heads = [i for i, it in enumerate(items) if it[1] is None and i > 0]
+            if heads:
+                cut = min(heads, key=lambda i: abs(i - len(items) / 2))
+                places = [(0, i) if i < cut else (1, i - cut) for i in range(len(items))]
+                columns = 2
+        rows = max(r for _, r in places) + 1
+        width = max(anchor.rect.w, col_w * columns)
+        col_w = width // columns
+        x = min(max(8, anchor.rect.x), self.window.get_width() - width - 8)
         opening = ease(min(1.0, (time.monotonic() - since) / 0.16))
         if opening < 1:
             self.anim.moving = True
-        height = 8 + item_h * len(items)
+        height = 8 + item_h * rows
         # Drawn straight on the window with solid colours: nothing of the
         # picture shows through, whatever is under the mouse.
         win = self.window
@@ -5132,7 +5162,12 @@ class Mirror:
         round_rect(win, (78, 78, 94), panel_rect, width=1, border_radius=12)
         buttons = []
         for i, (text, action, chosen, dot) in enumerate(items):
-            row = pygame.Rect(x + 4, y + 4 + i * item_h, width - 8, item_h)
+            col, r = places[i]
+            row = pygame.Rect(x + 4 + col * col_w, y + 4 + r * item_h, col_w - 8, item_h)
+            if action is None:                       # a small heading
+                label = self.small.render(text.upper() if LANG == "en" else text, True, MUTED)
+                win.blit(label, (row.x + 12, row.bottom - label.get_height() - 4))
+                continue
             hover = self.anim.go(("dd", menu, i), 1.0 if row.collidepoint(mouse) else 0.0, 20)
             base = (26, 26, 33)
             if chosen:
@@ -6048,14 +6083,33 @@ class Mirror:
             if action == 0:
                 self.paste_from_pc()
             return True
+        if self.pad_mode and self.state == "mirror" and not self.controlling() \
+                and event.scancode in self.pad_by_scan():
+            if action == 0:
+                self.toast("Gamepad: waiting for the control of the console...")
+                if self.pad_logged < 8:
+                    self.pad_logged += 1
+                    companion = self.companion
+                    log(f"Gamepad: no control yet (control={self.control}, companion="
+                        f"{'yes' if companion else 'no'}, socket="
+                        f"{'yes' if companion and companion.has_control() else 'no'})")
+            return True
         if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE, pygame.K_F6,
                                                     pygame.K_F8, pygame.K_F9, pygame.K_F10):
             return False
         if self.pad_mode:
             name = self.pad_by_scan().get(event.scancode)
             if name:
+                if self.pad_logged < 8:
+                    self.pad_logged += 1
+                    log(f"Gamepad: key {pygame.key.name(event.key)} (scancode "
+                        f"{event.scancode}) -> {name} {'down' if action == 0 else 'up'}")
                 self.pad_press(name, action == 0)
                 return True
+            if action == 0 and self.pad_logged < 8:
+                self.pad_logged += 1
+                log(f"Gamepad: key {pygame.key.name(event.key)} (scancode {event.scancode}) "
+                    "is not a gamepad key")
         code = ANDROID_KEYS.get(event.key)
         if code is None:
             return action == 0 and event.key not in (pygame.K_h, pygame.K_F1)
