@@ -26,6 +26,11 @@ import java.nio.charset.StandardCharsets;
  *   KEY:   2, action (0 down, 1 up), screen, keycode (i32), meta state (i32)
  *   PASTE: 3, screen, length (i32), UTF-8 text
  *          -> puts the text in the console's clipboard and pastes it
+ *   PAD KEY: 4, action (0 down, 1 up), screen, keycode (i32)
+ *          -> a gamepad button (KEYCODE_BUTTON_A, DPAD_UP...), as if it came
+ *             from the console's own gamepad
+ *   PAD AXES: 5, screen, then 6 x i16 (-32767..32767): left stick X, Y,
+ *          right stick X, Y, left trigger, right trigger (0..32767)
  *
  * And from the console to the PC, after the "OK" line:
  *   CLIPBOARD: 1, length (i32), UTF-8 text  (something was copied on the console)
@@ -35,6 +40,8 @@ final class Control {
     private static final int TYPE_TOUCH = 1;
     private static final int TYPE_KEY = 2;
     private static final int TYPE_PASTE = 3;
+    private static final int TYPE_PAD_KEY = 4;
+    private static final int TYPE_PAD_AXES = 5;
     private static final int TO_PC_CLIPBOARD = 1;
     private static final int KEYCODE_PASTE = 279;
     private static final int MAX_TEXT = 1 << 20;
@@ -87,6 +94,18 @@ final class Control {
                     byte[] bytes = new byte[length];
                     in.readFully(bytes);
                     paste(displays, screen, new String(bytes, StandardCharsets.UTF_8));
+                } else if (type == TYPE_PAD_KEY) {
+                    int action = in.readUnsignedByte();
+                    int screen = in.readUnsignedByte();
+                    int keycode = in.readInt();
+                    padKey(displays, action, screen, keycode);
+                } else if (type == TYPE_PAD_AXES) {
+                    int screen = in.readUnsignedByte();
+                    float[] axes = new float[6];
+                    for (int i = 0; i < 6; i++) {
+                        axes[i] = in.readShort() / 32767f;
+                    }
+                    padAxes(displays, screen, axes);
                 } else {
                     throw new IOException("unknown message " + type);
                 }
@@ -184,7 +203,7 @@ final class Control {
     }
 
     /** Logical ids of the screens: [main, second...]. */
-    private static int[] displayIds() {
+    static int[] displayIds() {
         try {
             Object global = displayManagerGlobal();
             int[] ids = (int[]) global.getClass().getMethod("getDisplayIds").invoke(global);
@@ -266,6 +285,69 @@ final class Control {
                 keycode, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
                 InputDevice.SOURCE_KEYBOARD);
         inject(event, displayFor(displays, screen));
+    }
+
+    // -- gamepad -------------------------------------------------------------
+
+    private static int padDevice = Integer.MIN_VALUE;
+    private static long padDown;
+
+    /** The console's own gamepad (games listen to it), or -1 (virtual). */
+    private static int padDeviceId() {
+        if (padDevice != Integer.MIN_VALUE) {
+            return padDevice;
+        }
+        padDevice = KeyCharacterMap.VIRTUAL_KEYBOARD;
+        try {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice device = InputDevice.getDevice(id);
+                if (device == null || device.isVirtual()) {
+                    continue;
+                }
+                int sources = device.getSources();
+                if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                        || (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+                    padDevice = id;
+                    System.out.println("INFO gamepad: " + device.getName() + " (" + id + ")");
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            System.out.println("INFO no gamepad found: " + e);
+        }
+        return padDevice;
+    }
+
+    private static void padKey(int[] displays, int action, int screen, int keycode) {
+        long now = SystemClock.uptimeMillis();
+        KeyEvent event = new KeyEvent(now, now,
+                action == 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
+                keycode, 0, 0, padDeviceId(), 0, 0, InputDevice.SOURCE_GAMEPAD);
+        inject(event, displayFor(displays, screen));
+    }
+
+    private static void padAxes(int[] displays, int screen, float[] axes) {
+        long now = SystemClock.uptimeMillis();
+        if (padDown == 0) {
+            padDown = now;
+        }
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].setAxisValue(MotionEvent.AXIS_X, axes[0]);
+        coords[0].setAxisValue(MotionEvent.AXIS_Y, axes[1]);
+        coords[0].setAxisValue(MotionEvent.AXIS_Z, axes[2]);
+        coords[0].setAxisValue(MotionEvent.AXIS_RZ, axes[3]);
+        coords[0].setAxisValue(MotionEvent.AXIS_LTRIGGER, axes[4]);
+        coords[0].setAxisValue(MotionEvent.AXIS_RTRIGGER, axes[5]);
+        coords[0].setAxisValue(MotionEvent.AXIS_BRAKE, axes[4]);
+        coords[0].setAxisValue(MotionEvent.AXIS_GAS, axes[5]);
+        MotionEvent event = MotionEvent.obtain(padDown, now, MotionEvent.ACTION_MOVE, 1,
+                props, coords, 0, 0, 1f, 1f, padDeviceId(), 0,
+                InputDevice.SOURCE_JOYSTICK, 0);
+        inject(event, displayFor(displays, screen));
+        event.recycle();
     }
 
     private static void inject(InputEvent event, int displayId) {

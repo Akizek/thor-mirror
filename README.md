@@ -44,7 +44,8 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
 | 🎚️ **Quality presets** | *Smooth*, *Balanced*, *Quality*, *Max* — switch any time. A small corner indicator shows USB / Wi-Fi, the quality and the pictures per second. |
 | 🌙 **Console screen dark or off** | Optional: *Dark* (lowest backlight, the console's buttons still work) or *Off* (panels off, control it from the PC). Back to normal at the end. |
 | 🧊 **60 Hz or 120 Hz** | The console runs at 60 Hz while mirroring (default), so it heats much less, or at 120 Hz for the smoothest picture. Change it any time; its own setting comes back at the end. |
-| 📸 **Screenshots and videos** | `F9` saves a screenshot at the console's own size, `F10` starts / stops a video (.mp4, picture only, full quality, almost no extra work). In `Videos\Thor Mirror`. |
+| 📸 **Screenshots and videos** | `F9` saves a screenshot at the console's own size, `F10` starts / stops a video (.mp4 with the console's sound, full picture quality, almost no extra work). In `Videos\Thor Mirror`. |
+| 🎮 **Apps and keyboard gamepad** | `F8` lists the console's games and apps (with icons) and opens one on the top or bottom screen. `F6` turns the keyboard into a gamepad (WASD stick, arrows D-pad...), every key can be changed. |
 | ⬆️ **Updates inside the app** | When a new version is out, *Update* downloads it, checks it and installs it, then Thor Mirror opens again. Your settings stay. |
 | 🌍 **English or French** | Pick the language at the top of the menu. |
 | 🎨 **Colour code** | Green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. |
@@ -93,7 +94,9 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 | Key | Action |
 |---|---|
 | `F9` | Screenshot (in `Videos\Thor Mirror`) |
-| `F10` | Start / stop a video recording |
+| `F10` | Start / stop a video recording (with sound) |
+| `F8` | Apps of the console: open a game |
+| `F6` | Keyboard as a gamepad, on / off |
 | `F11` / double click | Full screen |
 | `Esc` | Leave full screen, back to the menu, or quit |
 | `B` | Main screen › bottom screen › both screens |
@@ -105,7 +108,7 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 | `T` | Thor view: set up the small buttons (control off) |
 | `H` / `F1` | Help |
 
-With **Control: on**, the keyboard goes to the console, except `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
+With **Control: on**, the keyboard goes to the console, except `F6`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
 
 ### Clipboard
 
@@ -180,7 +183,7 @@ If a button of your console does not light up, its name is written to `thor_mirr
 
 - The picture comes from Android's own recorder: it restarts every 3 minutes (the next recording starts just before, so the picture goes on), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
 - Control: one finger (no pinch yet), keyboard keys; no gamepad yet.
-- Videos (`F10`) hold the picture only, not the sound yet; with both screens, one video per screen.
+- Videos (`F10`): with both screens, one video per screen. The sound needs Android 13's playback capture (as for *Sound: PC*).
 - The update inside the app needs the GitHub repository to be public, and works with the installed version (the zip version opens the download page).
 
 See the [changelog](CHANGELOG.md) for what changed in each version.
