@@ -2205,9 +2205,95 @@ def gradient_rect(surface, rect, top, bottom, radius):
         pygame.draw.line(layer, mix(top, bottom, row / max(1, rect.h - 1)), (0, row),
                          (rect.w, row))
     mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-    pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
+    round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
     layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
     surface.blit(layer, rect.topleft)
+
+
+# ------------------------------------------------------ smooth shapes ---
+#
+# pygame draws rounded corners and circles with hard, stair-step edges.
+# These draw the same shapes with soft (anti-aliased) edges: the straight
+# parts are plain rectangles, the round parts come from small pictures
+# drawn four times bigger and scaled down, kept in a cache.
+
+_SHAPES = {}
+SMOOTH = 4
+
+
+def _cached(key, make):
+    shape = _SHAPES.get(key)
+    if shape is None:
+        if len(_SHAPES) > 600:
+            _SHAPES.clear()
+        shape = _SHAPES[key] = make()
+    return shape
+
+
+def _disc(radius, rgba, width=0):
+    """A smooth circle (or ring) of this radius, on a (2r x 2r) surface."""
+    def make():
+        size = 2 * radius
+        big = pygame.Surface((size * SMOOTH, size * SMOOTH), pygame.SRCALPHA)
+        center = (size * SMOOTH / 2, size * SMOOTH / 2)
+        pygame.draw.circle(big, (*rgba[:3], 255), center, radius * SMOOTH)
+        if width and width < radius:
+            pygame.draw.circle(big, (0, 0, 0, 0), center, (radius - width) * SMOOTH)
+        disc = pygame.transform.smoothscale(big, (size, size))
+        if rgba[3] < 255:
+            disc.fill((255, 255, 255, rgba[3]), special_flags=pygame.BLEND_RGBA_MULT)
+        return disc
+    return _cached(("disc", radius, rgba, width), make)
+
+
+def _rgba(color):
+    color = tuple(int(c) for c in color)
+    if len(color) == 3:
+        return (*color, 255)
+    # nearby see-through levels share one cached picture (fades animate them)
+    return (*color[:3], 255 if color[3] >= 253 else color[3] & ~3)
+
+
+def aa_circle(surface, color, center, radius, width=0):
+    """pygame.draw.circle with soft edges."""
+    radius = int(round(radius))
+    if radius < 1:
+        return
+    rgba = _rgba(color)
+    disc = _disc(radius, rgba, int(width))
+    surface.blit(disc, (int(round(center[0])) - radius, int(round(center[1])) - radius))
+
+
+def round_rect(surface, color, rect, width=0, border_radius=0):
+    """pygame.draw.rect(..., border_radius=r) with soft round corners."""
+    rect = pygame.Rect(rect)
+    if rect.w <= 0 or rect.h <= 0:
+        return rect
+    r = int(min(border_radius, rect.w // 2, rect.h // 2))
+    if r < 2:
+        return pygame.draw.rect(surface, color, rect, width, border_radius=max(0, r))
+    rgba = _rgba(color)
+    width = int(width)
+    x, y, w, h = rect
+    disc = _disc(r, rgba, width)
+    corners = ((0, 0, x, y), (r, 0, x + w - r, y), (0, r, x, y + h - r),
+               (r, r, x + w - r, y + h - r))
+    for sx, sy, dx, dy in corners:
+        surface.blit(disc, (dx, dy), (sx, sy, r, r))
+    if width <= 0 or width >= r:
+        if w > 2 * r:
+            pygame.draw.rect(surface, rgba, (x + r, y, w - 2 * r, r))
+            pygame.draw.rect(surface, rgba, (x + r, y + h - r, w - 2 * r, r))
+        if h > 2 * r:
+            pygame.draw.rect(surface, rgba, (x, y + r, w, h - 2 * r))
+    else:
+        if w > 2 * r:
+            pygame.draw.rect(surface, rgba, (x + r, y, w - 2 * r, width))
+            pygame.draw.rect(surface, rgba, (x + r, y + h - width, w - 2 * r, width))
+        if h > 2 * r:
+            pygame.draw.rect(surface, rgba, (x, y + r, width, h - 2 * r))
+            pygame.draw.rect(surface, rgba, (x + w - width, y + r, width, h - 2 * r))
+    return rect
 
 
 # ---------------------------------------------------------------- icons ---
@@ -2415,12 +2501,12 @@ class Button:
         radius = min(18, rect.h // 2)
         # glow under the button, stronger on hover
         glow = pygame.Surface((rect.w + 12, rect.h + 12), pygame.SRCALPHA)
-        pygame.draw.rect(glow, (*glow_color, int(10 + 45 * h)), glow.get_rect(),
+        round_rect(glow, (*glow_color, int(10 + 45 * h)), glow.get_rect(),
                          border_radius=radius + 6)
         surface.blit(glow, (rect.x - 6, rect.y - 3))
         gradient_rect(surface, rect, top, bottom, radius)
         # light line along the top edge
-        pygame.draw.rect(surface, mix(top, (255, 255, 255), 0.45),
+        round_rect(surface, mix(top, (255, 255, 255), 0.45),
                          (rect.x + radius, rect.y + 1, rect.w - 2 * radius, 2), border_radius=1)
         # a shine that sweeps across every few seconds
         now = time.monotonic()
@@ -2455,11 +2541,11 @@ class Button:
             progress = (now - start) / 0.45
             if 0 <= progress < 1:
                 layer = pygame.Surface(rect.size, pygame.SRCALPHA)
-                pygame.draw.circle(layer, (255, 255, 255, int(70 * (1 - progress))),
+                aa_circle(layer, (255, 255, 255, int(70 * (1 - progress))),
                                    (pos[0] - rect.x, pos[1] - rect.y),
                                    int(rect.w * (0.1 + 0.9 * ease(progress))))
                 mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-                pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
+                round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
                 layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
                 surface.blit(layer, rect.topleft)
 
@@ -2487,13 +2573,13 @@ class Button:
         rect = self.rect.inflate(-int(self.rect.w * shrink), -int(self.rect.h * shrink * 1.6))
         if h > 0.02 and self.enabled:
             shadow = pygame.Surface((rect.w + 8, rect.h + 8), pygame.SRCALPHA)
-            pygame.draw.rect(shadow, (0, 0, 0, int(70 * h * (1 - press))),
+            round_rect(shadow, (0, 0, 0, int(70 * h * (1 - press))),
                              shadow.get_rect(), border_radius=14)
             surface.blit(shadow, (rect.x - 4, rect.y - 1))
-        pygame.draw.rect(surface, color, rect, border_radius=10)
+        round_rect(surface, color, rect, border_radius=10)
         if sel > 0.02 or h > 0.02:
             edge = mix(color, (255, 255, 255), 0.25)
-            pygame.draw.rect(surface, edge, rect, width=1, border_radius=10)
+            round_rect(surface, edge, rect, width=1, border_radius=10)
         # Click ripple: a light circle that grows from where it was clicked
         now = time.monotonic()
         for key, pos, start in ripples:
@@ -2504,10 +2590,10 @@ class Button:
                 continue
             layer = pygame.Surface(rect.size, pygame.SRCALPHA)
             radius = int(max(rect.w, rect.h) * (0.2 + 1.1 * ease(progress)))
-            pygame.draw.circle(layer, (255, 255, 255, int(70 * (1 - progress))),
+            aa_circle(layer, (255, 255, 255, int(70 * (1 - progress))),
                                (pos[0] - rect.x, pos[1] - rect.y), radius)
             mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-            pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=10)
+            round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=10)
             layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
             surface.blit(layer, rect.topleft)
             anim.moving = True
@@ -2541,7 +2627,7 @@ class Button:
         elif self.dot and self.enabled:
             total = label.get_width() + 16
             left = center_x - total // 2
-            pygame.draw.circle(surface, self.dot, (left + 5, rect.centery), 5)
+            aa_circle(surface, self.dot, (left + 5, rect.centery), 5)
             surface.blit(label, label.get_rect(midleft=(left + 16, rect.centery)))
         else:
             surface.blit(label, label.get_rect(center=(center_x, rect.centery)))
@@ -3361,7 +3447,7 @@ class Mirror:
         items: [(text, action, selected)]. Returns Buttons for the clicks."""
         font = font or (self.font if rect[3] >= 44 else self.small)
         x, y, w, h = rect
-        pygame.draw.rect(page, PANEL, rect, border_radius=12)
+        round_rect(page, PANEL, rect, border_radius=12)
         count = len(items)
         each = (w - 8) / count
         chosen = next((i for i, item in enumerate(items) if item[2]), None)
@@ -3377,7 +3463,7 @@ class Mirror:
                                  1.0 if (seg.collidepoint(mouse) and held) else 0.0, 30)
             if hover > 0.01 and i != chosen:
                 layer = pygame.Surface(seg.size, pygame.SRCALPHA)
-                pygame.draw.rect(layer, (255, 255, 255, int(22 * hover + 18 * press)),
+                round_rect(layer, (255, 255, 255, int(22 * hover + 18 * press)),
                                  layer.get_rect(), border_radius=9)
                 page.blit(layer, seg.topleft)
             buttons.append(button)
@@ -3395,9 +3481,9 @@ class Mirror:
                 pill_color = mix(colors[low], colors[high], px - low)
             else:
                 pill_color = ACCENT
-            pygame.draw.rect(glow, (*pill_color, 45), glow.get_rect(), border_radius=14)
+            round_rect(glow, (*pill_color, 45), glow.get_rect(), border_radius=14)
             page.blit(glow, (pill.x - 6, pill.y - 6))
-            pygame.draw.rect(page, pill_color, pill, border_radius=9)
+            round_rect(page, pill_color, pill, border_radius=9)
         else:
             px = -10.0
         now = time.monotonic()
@@ -3419,10 +3505,10 @@ class Mirror:
                     seg = button.rect
                     layer = pygame.Surface(seg.size, pygame.SRCALPHA)
                     radius = int(max(seg.w, seg.h) * (0.2 + 1.1 * ease(progress)))
-                    pygame.draw.circle(layer, (255, 255, 255, int(60 * (1 - progress))),
+                    aa_circle(layer, (255, 255, 255, int(60 * (1 - progress))),
                                        (pos[0] - seg.x, pos[1] - seg.y), radius)
                     mask = pygame.Surface(seg.size, pygame.SRCALPHA)
-                    pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=9)
+                    round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=9)
                     layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
                     page.blit(layer, seg.topleft)
                     self.anim.moving = True
@@ -3491,9 +3577,9 @@ class Mirror:
         if y + h > win_h - 8:
             y = rect.top - h - 8
         bubble = pygame.Surface((w, h + 8), pygame.SRCALPHA)
-        pygame.draw.rect(bubble, (0, 0, 0, 110), (2, 4, w - 2, h + 2), border_radius=12)
-        pygame.draw.rect(bubble, (40, 40, 50), (0, 0, w, h), border_radius=10)
-        pygame.draw.rect(bubble, (86, 86, 104), (0, 0, w, h), width=1, border_radius=10)
+        round_rect(bubble, (0, 0, 0, 110), (2, 4, w - 2, h + 2), border_radius=12)
+        round_rect(bubble, (40, 40, 50), (0, 0, w, h), border_radius=10)
+        round_rect(bubble, (86, 86, 104), (0, 0, w, h), width=1, border_radius=10)
         yy = 9
         for surf in surfs:
             bubble.blit(surf, (14, yy))
@@ -3549,11 +3635,11 @@ class Mirror:
         icon_name, text, color, longer = self.device_status()
         label = self.font.render(text, True, TEXT)
         pill = pygame.Rect(x, y, label.get_width() + 78, 42)
-        pygame.draw.rect(page, PANEL, pill, border_radius=21)
-        pygame.draw.rect(page, mix(PANEL, color, 0.35), pill, width=1, border_radius=21)
+        round_rect(page, PANEL, pill, border_radius=21)
+        round_rect(page, mix(PANEL, color, 0.35), pill, width=1, border_radius=21)
         pulse = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 200).x
         halo = pygame.Surface((34, 34), pygame.SRCALPHA)
-        pygame.draw.circle(halo, (*color, int(55 * pulse)), (17, 17), 10 + int(6 * pulse))
+        aa_circle(halo, (*color, int(55 * pulse)), (17, 17), 10 + int(6 * pulse))
         page.blit(halo, (x + 6, y + 4))
         blit_icon(page, icon_name, (x + 23, y + 21), 22, color)
         page.blit(label, (x + 46, y + 21 - label.get_height() // 2))
@@ -3703,7 +3789,7 @@ class Mirror:
         bar = pygame.Rect(x, y, width, 46)
         hover = self.anim.go(("hover", "more"), 1.0 if bar.collidepoint(mouse) else 0.0, 18)
         level = self.anim.go("more", 1.0 if self.show_more else 0.0, 14)
-        pygame.draw.rect(page, mix(PANEL, HOVER, 0.35 * hover), bar, border_radius=12)
+        round_rect(page, mix(PANEL, HOVER, 0.35 * hover), bar, border_radius=12)
         blit_icon(page, "sliders", (x + 24, y + 23), 20, MUTED)
         name = self.font.render(tr("More settings"), True, TEXT)
         page.blit(name, (x + 44, y + 23 - name.get_height() // 2))
@@ -3800,11 +3886,11 @@ class Mirror:
             progress = (now - start) / 0.45
             if 0 <= progress < 1:
                 layer = pygame.Surface(rect.size, pygame.SRCALPHA)
-                pygame.draw.circle(layer, (255, 255, 255, int(50 * (1 - progress))),
+                aa_circle(layer, (255, 255, 255, int(50 * (1 - progress))),
                                    (pos[0] - rect.x, pos[1] - rect.y),
                                    int(rect.w * (0.1 + 0.9 * ease(progress))))
                 mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-                pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(),
+                round_rect(mask, (255, 255, 255, 255), mask.get_rect(),
                                  border_radius=radius)
                 layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
                 page.blit(layer, rect.topleft)
@@ -3830,14 +3916,14 @@ class Mirror:
         button_w = self.small.size(action_text)[0] + 52
         w = min(right - left, label.get_width() + (60 if busy else 66 + button_w))
         rect = pygame.Rect(right - w, y, w, 42)
-        pygame.draw.rect(page, (26, 50, 34), rect, border_radius=21)
-        pygame.draw.rect(page, mix((26, 50, 34), GOOD, 0.6), rect, width=1, border_radius=21)
+        round_rect(page, (26, 50, 34), rect, border_radius=21)
+        round_rect(page, mix((26, 50, 34), GOOD, 0.6), rect, width=1, border_radius=21)
         blit_icon(page, "update", (rect.x + 22, rect.centery), 18, GOOD)
         page.blit(label, (rect.x + 40, rect.centery - label.get_height() // 2))
         if upd and upd.state == "downloading":
             bar = pygame.Rect(rect.x + 16, rect.bottom - 7, rect.w - 32, 3)
-            pygame.draw.rect(page, (40, 70, 50), bar, border_radius=2)
-            pygame.draw.rect(page, GOOD, (bar.x, bar.y, int(bar.w * upd.progress), 3),
+            round_rect(page, (40, 70, 50), bar, border_radius=2)
+            round_rect(page, GOOD, (bar.x, bar.y, int(bar.w * upd.progress), 3),
                              border_radius=2)
             self.anim.moving = True
         self.add_tip(rect, upd.error if (upd and upd.state == "failed" and upd.error)
@@ -3994,7 +4080,7 @@ class Mirror:
                     "then tap it to open it. Same Wi-Fi as this PC."),
                  tr("Tap Pair device with pairing code, and type the 6-digit code here.")]
         for i, step in enumerate(steps):
-            pygame.draw.circle(self.window, ACCENT, (x + 15, y + 14), 15)
+            aa_circle(self.window, ACCENT, (x + 15, y + 14), 15)
             number = self.font.render(str(i + 1), True, ACCENT_TEXT)
             self.window.blit(number, number.get_rect(center=(x + 15, y + 14)))
             for line in self.wrap(step, self.font, main_w - 50):
@@ -4009,8 +4095,8 @@ class Mirror:
         for i in range(6):
             box = pygame.Rect(x + i * (box_w + 12), y, box_w, 80)
             focus = self.pair_focus == "code" and i == min(len(code), 5)
-            pygame.draw.rect(self.window, (38, 38, 48), box, border_radius=12)
-            pygame.draw.rect(self.window, ACCENT if focus else (74, 74, 90), box,
+            round_rect(self.window, (38, 38, 48), box, border_radius=12)
+            round_rect(self.window, ACCENT if focus else (74, 74, 90), box,
                              width=3 if focus else 2, border_radius=12)
             if i < len(code):
                 digit = self.title_font.render(code[i], True, TEXT)
@@ -4026,7 +4112,7 @@ class Mirror:
             dot, text = GOOD, tr("Console found on the network ({a}).").format(a=self.pair_found)
         else:
             dot, text = MUTED, tr("Looking for the console's pairing screen on the network...")
-        pygame.draw.circle(self.window, dot, (x + 8, y + 13), 7)
+        aa_circle(self.window, dot, (x + 8, y + 13), 7)
         for line in self.wrap(text, self.small, main_w - 30):
             self.window.blit(self.small.render(line, True, dot if self.pair_found else MUTED),
                              (x + 24, y + 1))
@@ -4040,8 +4126,8 @@ class Mirror:
         self.window.blit(self.small.render(label, True, ACCENT if need_address else MUTED), (x, y))
         y += 28
         addr_box = pygame.Rect(x, y, min(340, main_w), 48)
-        pygame.draw.rect(self.window, (38, 38, 48), addr_box, border_radius=10)
-        pygame.draw.rect(self.window, ACCENT if self.pair_focus == "addr" else (74, 74, 90),
+        round_rect(self.window, (38, 38, 48), addr_box, border_radius=10)
+        round_rect(self.window, ACCENT if self.pair_focus == "addr" else (74, 74, 90),
                          addr_box, width=2, border_radius=10)
         addr = self.pair_fields["addr"]
         cursor = "|" if self.pair_focus == "addr" and int(now * 2) % 2 == 0 else ""
@@ -4070,7 +4156,7 @@ class Mirror:
             text = tr(pairer.status)
             if pairer.state in ("waiting", "pairing", "connecting"):
                 text = text.rstrip(".") + "." * (1 + int(now * 2.5) % 3)
-            pygame.draw.circle(self.window, color, (x + 9, y + 15), 8)
+            aa_circle(self.window, color, (x + 9, y + 15), 8)
             for line in self.wrap(text, self.font, width - 30):
                 self.window.blit(self.font.render(line, True, color), (x + 28, y))
                 y += 32
@@ -4094,7 +4180,7 @@ class Mirror:
         if self.show_qr:
             image = self.qr_surface(260)
             qr_rect = image.get_rect(topleft=(x + width - 275, top + 122))
-            pygame.draw.rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
+            round_rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
             self.window.blit(image, qr_rect)
             caption = self.small.render(tr("Pair device with QR code"), True, MUTED)
             self.window.blit(caption, caption.get_rect(midtop=(qr_rect.centerx,
@@ -4346,11 +4432,11 @@ class Mirror:
         clip = win.get_clip()
         win.set_clip(pygame.Rect(x - 4, y - 4, width + 8, int((height + 8) * opening)))
         shadow = pygame.Surface((width + 16, height + 16), pygame.SRCALPHA)
-        pygame.draw.rect(shadow, (0, 0, 0, 120), shadow.get_rect(), border_radius=16)
+        round_rect(shadow, (0, 0, 0, 120), shadow.get_rect(), border_radius=16)
         win.blit(shadow, (x - 8, y - 4))
         panel_rect = pygame.Rect(x, y, width, height)
-        pygame.draw.rect(win, (26, 26, 33), panel_rect, border_radius=12)
-        pygame.draw.rect(win, (78, 78, 94), panel_rect, width=1, border_radius=12)
+        round_rect(win, (26, 26, 33), panel_rect, border_radius=12)
+        round_rect(win, (78, 78, 94), panel_rect, width=1, border_radius=12)
         buttons = []
         for i, (text, action, chosen, dot) in enumerate(items):
             row = pygame.Rect(x + 4, y + 4 + i * item_h, width - 8, item_h)
@@ -4360,10 +4446,10 @@ class Mirror:
                 base = mix(base, ACCENT, 0.22)
             fill = mix(base, (255, 255, 255), 0.10 * hover + (0.05 if held and hover > 0.5 else 0))
             if chosen or hover > 0.01:
-                pygame.draw.rect(win, fill, row, border_radius=9)
+                round_rect(win, fill, row, border_radius=9)
             left = row.x + 14
             if dot:
-                pygame.draw.circle(win, dot, (left + 6, row.centery), 6)
+                aa_circle(win, dot, (left + 6, row.centery), 6)
             label = self.small.render(text, True, ACCENT if chosen else TEXT)
             win.blit(label, (left + 22, row.centery - label.get_height() // 2))
             if chosen:                               # a check mark
@@ -4456,7 +4542,7 @@ class Mirror:
             body = pygame.Rect(int(left - pad), int(top - pad), int(right - left + 2 * pad),
                                int(bottom - top + 2 * pad))
             layer = pygame.Surface(body.size, pygame.SRCALPHA)
-            pygame.draw.rect(layer, (34, 34, 40, int(255 * frame_level)), layer.get_rect(),
+            round_rect(layer, (34, 34, 40, int(255 * frame_level)), layer.get_rect(),
                              border_radius=pad * 2)
             self.window.blit(layer, body.topleft)
         now = time.monotonic()
@@ -4471,7 +4557,7 @@ class Mirror:
                 layer.fill((30, 30, 37, int(255 * alpha)))
                 bar_w = max(40, rect.w // 4)
                 bx = int((rect.w - bar_w) * (0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 160).x))
-                pygame.draw.rect(layer, (*ACCENT, int(160 * alpha * (0.6 + 0.4 * pulse))),
+                round_rect(layer, (*ACCENT, int(160 * alpha * (0.6 + 0.4 * pulse))),
                                  (bx, rect.h // 2 - 2, bar_w, 4), border_radius=2)
                 self.window.blit(layer, rect.topleft)
                 self.anim.moving = True
@@ -4522,9 +4608,9 @@ class Mirror:
                  "prepare": "Preparing the console...",
                  "picture": "Waiting for the first picture..."}.get(self.stage, "Starting...")
         self.text_center(tr(title), y - 34, self.font, TEXT)
-        pygame.draw.rect(self.window, (40, 40, 50), (x, y, width, 10), border_radius=5)
+        round_rect(self.window, (40, 40, 50), (x, y, width, 10), border_radius=5)
         fill = max(10, int(width * progress))
-        pygame.draw.rect(self.window, ACCENT, (x, y, fill, 10), border_radius=5)
+        round_rect(self.window, ACCENT, (x, y, fill, 10), border_radius=5)
         # a light that runs along the filled part
         shine_x = x + int((now * 0.8 % 1.0) * (fill + 60)) - 30
         shine = pygame.Surface((60, 10), pygame.SRCALPHA)
@@ -4547,7 +4633,7 @@ class Mirror:
                 color, radius = mix(ACCENT, (255, 230, 170), pulse * 0.5), 6 + int(pulse * 2)
             else:
                 color, radius = (70, 70, 84), 5
-            pygame.draw.circle(self.window, color, (cx, cy), radius)
+            aa_circle(self.window, color, (cx, cy), radius)
             label = self.small.render(tr(text), True, TEXT if i <= index else MUTED)
             self.window.blit(label, label.get_rect(center=(cx, cy + 24)))
         link = {"usb": "over USB", "wifi": "over Wi-Fi"}.get(self.mode)
@@ -4607,14 +4693,14 @@ class Mirror:
             w = text_w + 22 + extra
             y -= h
             pill = pygame.Surface((w, h), pygame.SRCALPHA)
-            pygame.draw.rect(pill, (10, 10, 14, int(200 * level)), pill.get_rect(),
+            round_rect(pill, (10, 10, 14, int(200 * level)), pill.get_rect(),
                              border_radius=h // 2)
             if dot:
-                pygame.draw.circle(pill, (*dot, int(255 * level)), (15, h // 2), 6)
+                aa_circle(pill, (*dot, int(255 * level)), (15, h // 2), 6)
             at = 11 + extra
             for i, surf in enumerate(surfs):
                 if i:
-                    pygame.draw.circle(pill, (90, 90, 100, int(255 * level)),
+                    aa_circle(pill, (90, 90, 100, int(255 * level)),
                                        (at - gap // 2, h // 2), 2)
                 surf.set_alpha(int(255 * level))
                 pill.blit(surf, (at, 5))
@@ -4855,11 +4941,11 @@ class Mirror:
             pulse = (time.monotonic() * 1.6) % 1.0
             radius = int(base_r * (1.4 + 0.8 * pulse))
             ring = pygame.Surface((radius * 2 + 6, radius * 2 + 6), pygame.SRCALPHA)
-            pygame.draw.circle(ring, (*ACCENT, int(230 * (1 - pulse))), (radius + 3, radius + 3),
+            aa_circle(ring, (*ACCENT, int(230 * (1 - pulse))), (radius + 3, radius + 3),
                                radius, max(2, int(3 * s + 1)))
             at = (int(ox + x * s), int(oy + y * s))
             self.window.blit(ring, ring.get_rect(center=at))
-            pygame.draw.circle(self.window, ACCENT, at, int(base_r * 1.3), max(2, int(2 * s + 1)))
+            aa_circle(self.window, ACCENT, at, int(base_r * 1.3), max(2, int(2 * s + 1)))
         step = teach["step"] + 1
         win_w, win_h = self.window.get_size()
         self.text_box(tr("Set up buttons {step}/{total}: press {where} on the console").format(
@@ -4893,11 +4979,11 @@ class Mirror:
         radius = max(6, int(g["pad"] * s * 1.6))
         hinge = pygame.Rect(int(ox + g["W"] * 0.06 * s), int(oy + (g["top"][3] - g["pad"]) * s),
                             int(g["W"] * 0.88 * s), int((g["bottom_y"] - g["top"][3] + 2 * g["pad"]) * s))
-        pygame.draw.rect(self.window, (22, 22, 27), hinge, border_radius=max(3, radius // 3))
+        round_rect(self.window, (22, 22, 27), hinge, border_radius=max(3, radius // 3))
         for box in (g["top"], g["bottom"]):
             body = rect(box)
-            pygame.draw.rect(self.window, (34, 34, 41), body, border_radius=radius)
-            pygame.draw.rect(self.window, (52, 52, 62), body, width=max(1, int(2 * s)),
+            round_rect(self.window, (34, 34, 41), body, border_radius=radius)
+            round_rect(self.window, (52, 52, 62), body, width=max(1, int(2 * s)),
                              border_radius=radius)
 
     def draw_thor_controls(self):
@@ -4941,8 +5027,8 @@ class Mirror:
                 dim = tuple(int(c * 0.45) for c in colour)
                 bright = tuple(min(255, int(c * 1.15 + 30)) for c in colour)
                 r = max(4, int(size * s * (0.92 if pressed.get(name) else 1.0)))
-                pygame.draw.circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(3 * s))), r)
-                pygame.draw.circle(self.window, mix(dim, level, bright), center, r)
+                aa_circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(3 * s))), r)
+                aa_circle(self.window, mix(dim, level, bright), center, r)
                 surf = self.pad_font(size * s * 1.05).render(
                     letter, True, mix((235, 235, 240), level, (20, 20, 24)))
                 self.window.blit(surf, surf.get_rect(center=center))
@@ -4953,14 +5039,14 @@ class Mirror:
                 click = glow("l3" if name == "lstick" else "r3")
                 # light ring around the stick, like the Thor's
                 ring = max(2, int(r * 0.10))
-                pygame.draw.circle(self.window, mix((70, 40, 30), max(moved, click, 0.25)),
+                aa_circle(self.window, mix((70, 40, 30), max(moved, click, 0.25)),
                                    center, r + ring, ring)
-                pygame.draw.circle(self.window, (26, 26, 32), center, r)
+                aa_circle(self.window, (26, 26, 32), center, r)
                 knob = (int(center[0] + stick[0] * r * 0.42), int(center[1] + stick[1] * r * 0.42))
                 level = max(click, moved * 0.5)
-                pygame.draw.circle(self.window, (18, 18, 22), (knob[0], knob[1] + max(1, int(3 * s))), int(r * 0.6))
-                pygame.draw.circle(self.window, mix((66, 66, 78), level), knob, int(r * 0.6))
-                pygame.draw.circle(self.window, mix((86, 86, 100), level), knob, int(r * 0.42), max(1, int(2 * s)))
+                aa_circle(self.window, (18, 18, 22), (knob[0], knob[1] + max(1, int(3 * s))), int(r * 0.6))
+                aa_circle(self.window, mix((66, 66, 78), level), knob, int(r * 0.6))
+                aa_circle(self.window, mix((86, 86, 100), level), knob, int(r * 0.42), max(1, int(2 * s)))
             elif kind == "dpad":
                 r = size * s
                 arm_w, arm_l = r * 0.6, r * 0.98
@@ -4974,7 +5060,7 @@ class Mirror:
                         "right": (cx + arm_w / 2, cy - arm_w / 2, arm_l - arm_w / 2, arm_w)}
                 for arm, (ax, ay, aw, ah) in arms.items():
                     box = pygame.Rect(int(ax), int(ay), int(aw) + 1, int(ah) + 1)
-                    pygame.draw.rect(self.window, mix(base, glow(arm)), box,
+                    round_rect(self.window, mix(base, glow(arm)), box,
                                      border_radius=max(2, int(r * 0.12)))
             elif kind in ("shoulder", "trigger", "menu"):
                 w, h = size
@@ -4983,14 +5069,14 @@ class Mirror:
                 level = glow(name)
                 rounded = max(3, box.height // 2)
                 shade = (40, 40, 49) if kind == "trigger" else base
-                pygame.draw.rect(self.window, mix(shade, level), box, border_radius=rounded)
+                round_rect(self.window, mix(shade, level), box, border_radius=rounded)
                 amount = triggers.get(name, 0.0) if kind == "trigger" else 0.0
                 if amount > 0.02 and level < 1.0:
                     fill = box.copy()
                     fill.width = max(rounded * 2, int(box.width * amount))
                     if name == "r2":
                         fill.right = box.right
-                    pygame.draw.rect(self.window, mix(shade, 0.35 + amount * 0.65), fill,
+                    round_rect(self.window, mix(shade, 0.35 + amount * 0.65), fill,
                                      border_radius=rounded)
                 if kind == "trigger":       # the label sits on the part above L1/R1
                     label_at = (center[0], box.y + int(box.height * 0.3))
@@ -5000,8 +5086,8 @@ class Mirror:
             elif kind == "small":
                 r = max(3, int(size * s))
                 level = glow(name)
-                pygame.draw.circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(2 * s))), r)
-                pygame.draw.circle(self.window, mix(base, level), center, r)
+                aa_circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(2 * s))), r)
+                aa_circle(self.window, mix(base, level), center, r)
 
         # Ripples: a gold ring that grows and fades from each press
         for name, start in ripples:
@@ -5021,7 +5107,7 @@ class Mirror:
                 continue
             colour = FACE_BUTTONS[name][1] if name in FACE_BUTTONS else ACCENT
             ring = pygame.Surface((radius * 2 + 4, radius * 2 + 4), pygame.SRCALPHA)
-            pygame.draw.circle(ring, (*colour, alpha), (radius + 2, radius + 2), radius,
+            aa_circle(ring, (*colour, alpha), (radius + 2, radius + 2), radius,
                                max(2, int(4 * s * (1 - progress) + 1)))
             self.window.blit(ring, ring.get_rect(center=pt(x, y)))
         self.draw_teach(controls, g, s, ox, oy)
