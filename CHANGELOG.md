@@ -2,6 +2,18 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - unreleased (test)
+
+### Added
+- **Screenshots and videos**: `F9` saves a PNG of each shown screen at the console's own size; `F10` starts / stops an .mp4 video. The video is the console's own H.264 picture written as it comes (no new encoding: full quality, almost no CPU), each picture at the time it arrived. It goes on across the 3-minute restarts and USB <-> Wi-Fi switches. Files in `Videos\Thor Mirror` (*Captures* button in the menu). Camera and record buttons in the toolbar, a red `REC m:ss` in the corner indicator, a white flash on screenshots. Picture only for now.
+- **Update inside the app**: with the installed version, *Update* downloads the new setup, checks its size and SHA-256 (new `.sha256` file published with each Release), runs it silently and opens the new version; settings are kept. The zip version still opens the download page.
+- **Code signing ready** in the GitHub build (off until a signing service is set up): SignPath or Azure Artifact Signing. See [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
+
+### Changed
+- **Lighter menu**: a short status pill (`Connected by USB`, `AYN Thor on Wi-Fi`...) with the full text on hover; the explanations under each choice became help bubbles shown when the mouse rests on it; sound, control, console screen and refresh rate are folded under *More settings* (one-line summary when closed, remembered); the update notice is a small pill next to the status.
+- **New icons**, drawn by the program (no image files): play, Wi-Fi, USB, screens, camera, record, folder, help, bug, settings... in the menu and the toolbar.
+- *Show the screens* no longer prints the long screen ids (they go to `thor_mirror.log`).
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

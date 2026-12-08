@@ -39,9 +39,11 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | 🎚️ **Qualité au choix** | *Smooth*, *Balanced*, *Quality*, *Max*, à tout moment. Un petit indicateur dans le coin affiche USB / Wi-Fi, la qualité et les images par seconde. |
 | 🌙 **Écran de la console sombre ou éteint** | En option : *Dark* (rétroéclairage au minimum, les boutons de la console marchent) ou *Off* (écrans éteints, contrôle depuis le PC). Tout revient à la fin. |
 | 🧊 **60 Hz ou 120 Hz** | La console tourne à 60 Hz pendant le miroir (par défaut) et chauffe beaucoup moins, ou à 120 Hz pour l'image la plus fluide. Modifiable à tout moment ; son réglage revient à la fin. |
+| 📸 **Captures et vidéos** | `F9` enregistre une capture à la taille réelle de l'écran, `F10` démarre / arrête une vidéo (.mp4, image seulement, qualité d'origine, presque sans effort en plus). Dans `Vidéos\Thor Mirror`. |
+| ⬆️ **Mises à jour intégrées** | Quand une nouvelle version sort, *Mettre à jour* la télécharge, la vérifie et l'installe, puis Thor Mirror se rouvre. Tes réglages restent. |
 | 🌍 **Anglais ou français** | Choisis la langue en haut du menu. |
 | 🎨 **Code couleur** | Vert = USB / frais / bon, bleu = Wi-Fi, doré = en cours ou ton choix, rouge = problème. |
-| 🪟 **Application simple** | Un menu, puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
+| 🪟 **Application simple** | Un menu court (les réglages moins courants sont rangés sous *Plus de réglages*, l'aide s'affiche quand la souris reste sur un choix), puis des boutons sur l'image quand tu bouges la souris. Tes choix sont mémorisés. |
 
 <p align="center">
   <img src="docs/thor-view.png" width="420" alt="Vue Thor : toute la console, avec les boutons appuyés allumés">
@@ -85,6 +87,8 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 
 | Touche | Action |
 |---|---|
+| `F9` | Capture d'écran (dans `Vidéos\Thor Mirror`) |
+| `F10` | Démarrer / arrêter l'enregistrement vidéo |
 | `F11` / double-clic | Plein écran |
 | `Échap` | Quitter le plein écran, revenir au menu, ou fermer |
 | `B` | Écran principal › écran du bas › les deux |
@@ -96,7 +100,7 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 | `T` | Vue Thor : régler les petits boutons (contrôle désactivé) |
 | `H` / `F1` | Aide |
 
-Avec le **contrôle activé**, le clavier va à la console, sauf `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
+Avec le **contrôle activé**, le clavier va à la console, sauf `F9`, `F10`, `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
 
 ### Presse-papiers
 
@@ -140,10 +144,12 @@ Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirr
 
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 
-## Limites (version 0.9)
+## Limites (version 0.10)
 
 - L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (l'enregistrement suivant démarre juste avant, l'image continue) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
 - Contrôle : un doigt (pas encore de pincement), touches du clavier ; pas encore de manette.
+- Les vidéos (`F10`) n'ont que l'image, pas encore le son ; avec les deux écrans, une vidéo par écran.
+- La mise à jour intégrée a besoin que le dépôt GitHub soit public, et marche avec la version installée (la version zip ouvre la page de téléchargement).
 
 Le [journal des versions](CHANGELOG.md) détaille les changements.
 

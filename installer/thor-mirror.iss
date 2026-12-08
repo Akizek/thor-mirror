@@ -58,6 +58,8 @@ Name: "{autodesktop}\Thor Mirror"; Filename: "{app}\ThorMirror.exe"; Tasks: desk
 
 [Run]
 Filename: "{app}\ThorMirror.exe"; Description: "{cm:LaunchProgram,Thor Mirror}"; Flags: nowait postinstall skipifsilent
+; Update from inside Thor Mirror (silent setup): open the new version at the end
+Filename: "{app}\ThorMirror.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 ; adb keeps running in the background after mirroring: stop it so the

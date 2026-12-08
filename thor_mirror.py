@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -500,7 +500,7 @@ class Stream:
     H.264 bytes, decodes them and prepares the newest picture at the size
     the window asks for; the main thread only has to show it."""
 
-    def __init__(self, serial, bitrate, size, screen_id, name):
+    def __init__(self, serial, bitrate, size, screen_id, name, recorder=None):
         cmd = [ADB, "-s", serial, "exec-out", "screenrecord",
                "--output-format=h264", f"--bit-rate={bitrate}",
                f"--time-limit={TIME_LIMIT}"]
@@ -519,6 +519,8 @@ class Stream:
         self.first_frame_at = None  # when the first picture was decoded
         self.decoded = 0            # frames decoded, for the FPS counter
         self.broken = False
+        self.recorder = recorder    # a video being recorded (F10) gets the packets
+        self.packets = 0
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0,
                                      creationflags=NO_WINDOW)
@@ -537,9 +539,13 @@ class Stream:
                 newest = None
                 try:
                     for packet in decoder.parse(data):
-                        for frame in decoder.decode(packet):
+                        frames = decoder.decode(packet)
+                        for frame in frames:
                             newest = frame
                             self.decoded += 1
+                        self.packets += 1
+                        if self.recorder is not None:
+                            self.recorder.feed(self, packet, frames[-1] if frames else None)
                 except av.error.InvalidDataError:
                     continue
                 if newest is None:
@@ -577,6 +583,125 @@ class Stream:
             pass
 
 
+def captures_folder():
+    """Where screenshots (F9) and videos (F10) go: Videos\\Thor Mirror."""
+    videos = os.path.join(os.path.expanduser("~"), "Videos")
+    if not os.path.isdir(videos):
+        videos = HERE
+    folder = os.path.join(videos, "Thor Mirror")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+class Recorder:
+    """Writes the H.264 picture of one screen into an .mp4 file, as it comes
+    from the console: no new encoding, so it costs almost nothing and keeps
+    the full quality. Each picture gets the time it arrived, because Android
+    only sends pictures when the screen changes.
+
+    Captures restart (3-minute limit, USB <-> Wi-Fi...): the newest one takes
+    over at its very first packet, which holds a whole picture."""
+
+    def __init__(self, path):
+        from fractions import Fraction
+        self.base = path                # without ".mp4"
+        self.time_base = Fraction(1, 1000)
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.source = None              # the Stream being recorded
+        self.waiting = []               # packets before the picture size is known
+        self.ready = False
+        self.size = None
+        self.out = None
+        self.video = None
+        self.part = 0
+        self.files = []
+        self.last_pts = -1
+        self.closed = False
+
+    def feed(self, source, packet, frame):
+        """Stream thread: one H.264 packet (and the picture decoded from it)."""
+        with self.lock:
+            if self.closed:
+                return
+            if source is not self.source:
+                if source.packets != 1:
+                    return              # joined in the middle: wait for a new capture
+                self.source, self.waiting, self.ready = source, [], False
+            arrived = time.monotonic()
+            if self.ready:
+                self._write(packet, arrived)
+                return
+            # The size of the picture is known with the first decoded picture
+            self.waiting.append((packet, arrived))
+            if frame is None:
+                del self.waiting[:-300]
+                return
+            try:
+                self._open((frame.width, frame.height))
+            except Exception as exc:
+                log(f"Recording: cannot write the video: {exc}")
+                self.closed = True
+                return
+            self.ready = True
+            for old, when in self.waiting:
+                self._write(old, when)
+            self.waiting = []
+
+    def _open(self, size):
+        if self.out is not None and size == self.size:
+            return                      # same size: the file goes on
+        self._close_file()
+        self.part += 1
+        path = self.base + (f"_{self.part}" if self.part > 1 else "") + ".mp4"
+        self.out = av.open(path, "w")
+        self.video = self.out.add_stream("h264")
+        self.video.width, self.video.height = size
+        self.video.time_base = self.time_base
+        self.size = size
+        self.file_start = None          # each file starts at 0 s
+        self.last_pts = -1
+        self.files.append(path)
+        log(f"Recording to {path} ({size[0]} x {size[1]})")
+
+    def _write(self, packet, arrived):
+        if self.file_start is None:
+            self.file_start = arrived
+        pts = max(self.last_pts + 1, int((arrived - self.file_start) * 1000))
+        self.last_pts = pts
+        try:
+            packet.stream = self.video
+            packet.pts = packet.dts = pts
+            packet.time_base = self.time_base
+            self.out.mux(packet)
+        except Exception as exc:
+            log(f"Recording: {exc}")
+
+    def _close_file(self):
+        if self.out is not None:
+            try:
+                self.out.close()
+            except Exception as exc:
+                log(f"Recording: closing the file: {exc}")
+            self.out = None
+
+    def stop(self):
+        """Ends the video. Returns the files written."""
+        with self.lock:
+            self.closed = True
+            self._close_file()
+        kept = []
+        for path in self.files:
+            try:
+                if os.path.getsize(path) > 1024:
+                    kept.append(path)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+        return kept
+
+
 class View:
     """One screen on the PC side: its stream and the picture shown.
 
@@ -596,12 +721,13 @@ class View:
         self.frame = None           # newest decoded frame, for resizes
         self.source_size = None     # size of the console's picture
         self.retries = 0            # captures started again for lack of picture
+        self.recorder = None        # video being recorded (F10)
 
     def start(self, serial, bitrate, size, screen_id):
         """Starts a capture. A running one keeps going until the new one has
         its first picture, so the window never goes black meanwhile."""
         self.params = (serial, bitrate, size, screen_id)
-        new = Stream(serial, bitrate, size, screen_id, self.name)
+        new = Stream(serial, bitrate, size, screen_id, self.name, self.recorder)
         if self.next_stream:
             self.next_stream.stop()
         if self.stream and self.stream.alive:
@@ -621,6 +747,30 @@ class View:
             if stream:
                 stream.stop()
         self.stream = self.next_stream = None
+        self.stop_recording()
+
+    def start_recording(self, path):
+        """Records this screen's video from now on. The capture starts again so
+        the file begins with a whole picture; the last one stays on screen."""
+        self.recorder = Recorder(path)
+        self.again()
+
+    def stop_recording(self):
+        recorder, self.recorder = self.recorder, None
+        for stream in (self.stream, self.next_stream):
+            if stream:
+                stream.recorder = None
+        return recorder.stop() if recorder else []
+
+    def screenshot(self, path):
+        """Saves the last picture at the console's own size. True when saved."""
+        frame = self.frame
+        if frame is None:
+            return False
+        rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+        surface = pygame.image.frombuffer(rgb.tobytes(), (frame.width, frame.height), "RGB")
+        pygame.image.save(surface, path)
+        return True
 
     def has_picture(self):
         return self.surface is not None
@@ -1727,6 +1877,42 @@ FR = {
     "the AYN button (bottom middle)": "le bouton AYN (en bas au milieu)",
     "SELECT (small button, top left)": "SELECT (petit bouton, en haut à gauche)",
     "START (small button, top right)": "START (petit bouton, en haut à droite)",
+    # 0.10: lighter menu, captures, updates
+    "Connected by USB": "Branchée en USB",
+    "{name} on Wi-Fi": "{name} en Wi-Fi",
+    "Wi-Fi ({ip})": "Wi-Fi ({ip})",
+    "No console found": "Aucune console trouvée",
+    "Enter / Space": "Entrée / Espace",
+    "Pair the console over Wi-Fi with a 6-digit code (once).":
+        "Associer la console en Wi-Fi avec un code à 6 chiffres (une seule fois).",
+    "Screens": "Écrans",
+    "Captures": "Captures",
+    "Folder": "Dossier",
+    "Show the console's screens and their sizes": "Voir les écrans de la console et leur taille",
+    "Screenshots (F9) and videos (F10)": "Captures d'écran (F9) et vidéos (F10)",
+    "The program's folder: settings and thor_mirror.log":
+        "Le dossier du programme : réglages et thor_mirror.log",
+    "Shortcuts and tips (H)": "Raccourcis et astuces (H)",
+    "Opens GitHub. Attach thor_mirror.log": "Ouvre GitHub. Joins thor_mirror.log",
+    "More settings": "Plus de réglages",
+    "Downloading {v}... {p}%": "Téléchargement de la {v}... {p} %",
+    "Update failed": "La mise à jour a échoué",
+    "Installing {v}...": "Installation de la {v}...",
+    "Version {v}": "Version {v}",
+    "Update": "Mettre à jour",
+    "Screenshot saved in Videos\\Thor Mirror": "Capture enregistrée dans Vidéos\\Thor Mirror",
+    "{n} screenshots saved in Videos\\Thor Mirror":
+        "{n} captures enregistrées dans Vidéos\\Thor Mirror",
+    "No picture yet": "Pas encore d'image",
+    "Video saved in Videos\\Thor Mirror ({t})": "Vidéo enregistrée dans Vidéos\\Thor Mirror ({t})",
+    "Nothing was recorded": "Rien n'a été enregistré",
+    "Recording (F10 to stop). Picture only, no sound.":
+        "Enregistrement (F10 pour arrêter). Image seulement, sans le son.",
+    "Recording, one video per screen (F10 to stop).":
+        "Enregistrement, une vidéo par écran (F10 pour arrêter).",
+    "Screenshot (F9)": "Capture d'écran (F9)",
+    "Stop the video (F10)": "Arrêter la vidéo (F10)",
+    "Record a video (F10)": "Enregistrer une vidéo (F10)",
 }
 
 # Help panel, one list per language
@@ -1746,6 +1932,8 @@ HELP = {
         "O                 console screen: on / dark / off  (control off)",
         "F                 corner info: link, quality, pictures per second",
         "T                 Thor view: set up the small buttons  (control off)",
+        "F9                screenshot   (Videos\\Thor Mirror)",
+        "F10               start / stop a video recording",
         "F11 or double click    full screen",
         "Esc               back to the menu",
         "",
@@ -1769,6 +1957,8 @@ HELP = {
         "O                 écran de la console : allumé / sombre / éteint",
         "F                 infos dans le coin : liaison, qualité, images/s",
         "T                 vue Thor : régler les petits boutons",
+        "F9                capture d'écran   (Vidéos\\Thor Mirror)",
+        "F10               démarrer / arrêter l'enregistrement vidéo",
         "F11 ou double-clic    plein écran",
         "Échap             retour au menu",
         "",
@@ -1813,8 +2003,9 @@ def version_tuple(text):
 
 
 def latest_version():
-    """(version, page) of the newest Release on GitHub, or None (no network,
-    no Release yet...). Runs in a background thread at start."""
+    """(version, page, setup download, SHA-256 download) of the newest
+    Release on GitHub, or None (no network, no Release yet, private
+    repository...). Runs in a background thread at start."""
     import urllib.request
     try:
         request = urllib.request.Request(
@@ -1825,10 +2016,94 @@ def latest_version():
             data = json.load(answer)
         tag = str(data.get("tag_name", ""))
         if tag and version_tuple(tag) > version_tuple(VERSION):
-            return tag.lstrip("v"), data.get("html_url") or RELEASES_URL
+            setup = checksum = None
+            for asset in data.get("assets") or []:
+                name = str(asset.get("name", ""))
+                url = asset.get("browser_download_url")
+                if name.startswith("ThorMirror-Setup") and name.endswith(".exe"):
+                    setup = (name, url, int(asset.get("size") or 0))
+                elif name.startswith("ThorMirror-Setup") and name.endswith(".sha256"):
+                    checksum = url
+            version = ".".join(str(n) for n in version_tuple(tag))
+            return version, data.get("html_url") or RELEASES_URL, setup, checksum
     except Exception as exc:
         log(f"Update check: {exc}")
     return None
+
+
+def installed_copy():
+    """True when this program was installed with ThorMirror-Setup (it can
+    then update itself with the next setup)."""
+    return FROZEN and os.name == "nt" and os.path.isfile(os.path.join(HERE, "unins000.exe"))
+
+
+class Updater:
+    """Downloads the setup of the new version in the background, checks it
+    (size, SHA-256 when the Release has it), then runs it without questions.
+    The setup closes Thor Mirror, installs over it (settings are kept) and
+    opens the new version."""
+
+    def __init__(self, setup, checksum):
+        self.name, self.url, self.size = setup
+        self.checksum_url = checksum
+        self.state = "downloading"      # downloading, ready, installing, failed
+        self.progress = 0.0
+        self.error = ""
+        self.path = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        import hashlib
+        import tempfile
+        import urllib.request
+        headers = {"User-Agent": f"ThorMirror/{VERSION}"}
+        try:
+            folder = os.path.join(tempfile.gettempdir(), "ThorMirror-update")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, os.path.basename(self.name))
+            digest = hashlib.sha256()
+            done = 0
+            with urllib.request.urlopen(urllib.request.Request(self.url, headers=headers),
+                                        timeout=20) as answer, open(path, "wb") as out:
+                total = int(answer.headers.get("Content-Length") or self.size or 0)
+                while True:
+                    chunk = answer.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    if total:
+                        self.progress = min(1.0, done / total)
+            if self.size and done != self.size:
+                raise ValueError(f"incomplete download ({done} of {self.size} bytes)")
+            if self.checksum_url:
+                with urllib.request.urlopen(urllib.request.Request(
+                        self.checksum_url, headers=headers), timeout=10) as answer:
+                    expected = answer.read().decode("ascii", "replace").split()[0].lower()
+                if expected != digest.hexdigest():
+                    raise ValueError("the download is damaged (SHA-256 does not match)")
+            self.progress = 1.0
+            self.path = path
+            self.state = "ready"
+            log(f"Update downloaded: {path}")
+        except Exception as exc:
+            log(f"Update download failed: {exc}")
+            self.error = str(exc)
+            self.state = "failed"
+
+    def install(self):
+        """Starts the setup, silent, and returns True: the program must quit."""
+        try:
+            subprocess.Popen([self.path, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                              "/CLOSEAPPLICATIONS"], close_fds=True)
+            self.state = "installing"
+            return True
+        except OSError as exc:
+            log(f"Cannot start the setup: {exc}")
+            self.error = str(exc)
+            self.state = "failed"
+            return False
 
 
 # ------------------------------------------------------------------ ui ---
@@ -1935,10 +2210,183 @@ def gradient_rect(surface, rect, top, bottom, radius):
     surface.blit(layer, rect.topleft)
 
 
+# ---------------------------------------------------------------- icons ---
+#
+# Small line icons (Wi-Fi, USB, play, camera...), drawn by the program
+# itself: no picture files, nothing under copyright. Each one is drawn four
+# times bigger on a 24 x 24 grid, then scaled down smoothly, which gives
+# clean, anti-aliased edges. Kept in a cache by name, size and colour.
+
+ICON_CACHE = {}
+
+
+def _icon_paint(name, s, color):
+    """Draws one icon on a transparent surface of s x s pixels (s = 4 x size)."""
+    surf = pygame.Surface((s, s), pygame.SRCALPHA)
+    k = s / 24.0
+    w = max(2, int(round(2.0 * k)))           # stroke width
+    c = (*color, 255)
+
+    def p(x, y):
+        return (x * k, y * k)
+
+    def dot(x, y, r=None):
+        pygame.draw.circle(surf, c, p(x, y), (r * k) if r else w / 2)
+
+    def line(*points, closed=False):
+        pts = [p(x, y) for x, y in points]
+        if closed:
+            pts.append(pts[0])
+        for a, b in zip(pts, pts[1:]):
+            pygame.draw.line(surf, c, a, b, w)
+        for a in pts:                          # round ends and joins
+            pygame.draw.circle(surf, c, a, w / 2)
+
+    def arc(cx, cy, r, start, end, steps=24):
+        import math
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start + (end - start) * i / steps)
+            pts.append((cx + r * math.cos(a), cy - r * math.sin(a)))
+        line(*pts)
+
+    def ring(cx, cy, r):
+        pygame.draw.circle(surf, c, p(cx, cy), r * k, w)
+
+    def rrect(x, y, rw, rh, radius, fill=False):
+        rect = pygame.Rect(int(x * k), int(y * k), int(rw * k), int(rh * k))
+        pygame.draw.rect(surf, c, rect, 0 if fill else w, border_radius=int(radius * k))
+
+    def erase_circle(cx, cy, r):
+        pygame.draw.circle(surf, (0, 0, 0, 0), p(cx, cy), r * k)
+
+    if name == "play":
+        pts = [p(7, 4.5), p(7, 19.5), p(19.5, 12)]
+        pygame.draw.polygon(surf, c, pts)
+        line((7, 4.5), (7, 19.5), (19.5, 12), closed=True)
+    elif name == "wifi":
+        arc(12, 19.5, 5, 45, 135)
+        arc(12, 19.5, 10, 45, 135)
+        arc(12, 19.5, 15, 47, 133)
+        dot(12, 19.5, 1.6)
+    elif name == "usb":
+        line((12, 4), (12, 18))
+        pygame.draw.polygon(surf, c, [p(12, 1.5), p(9.3, 5.5), p(14.7, 5.5)])
+        dot(12, 19.6, 2.3)
+        line((12, 15), (6.5, 11.5), (6.5, 8.5))
+        rrect(5, 6, 3, 3, 0.5, fill=True)
+        line((12, 12.5), (17.5, 9.5), (17.5, 7.5))
+        dot(17.5, 6.5, 1.7)
+    elif name == "screens":                     # two screens, one over the other
+        rrect(3, 2.5, 18, 10, 2)
+        rrect(5, 14.5, 14, 7.5, 2)
+    elif name == "folder":
+        line((3, 7), (3, 18.5), (21, 18.5), (21, 8.5), (12, 8.5), (10, 5.5), (3, 5.5),
+             closed=True)
+    elif name == "help":
+        ring(12, 12, 9.5)
+        arc(12, 9.5, 2.8, 160, -50, 16)
+        line((13.8, 11.6), (12, 13), (12, 14))
+        dot(12, 17.2, 1.2)
+    elif name == "bug":
+        rrect(8, 8, 8, 12, 4)
+        line((12, 11), (12, 20))
+        line((9, 5.5), (10.5, 8))
+        line((15, 5.5), (13.5, 8))
+        line((3.5, 13), (8, 13))
+        line((16, 13), (20.5, 13))
+        line((4.5, 8), (8, 10))
+        line((19.5, 8), (16, 10))
+        line((4.5, 19), (8, 17))
+        line((19.5, 19), (16, 17))
+    elif name == "camera":
+        line((3, 8), (7.5, 8), (9.5, 5), (14.5, 5), (16.5, 8), (21, 8), (21, 19), (3, 19),
+             closed=True)
+        ring(12, 13, 3.6)
+    elif name == "record":
+        dot(12, 12, 7)
+    elif name == "stop":
+        rrect(6, 6, 12, 12, 2.5, fill=True)
+    elif name == "download":
+        line((12, 3.5), (12, 15))
+        line((7, 10.5), (12, 15.5), (17, 10.5))
+        line((4, 15.5), (4, 20), (20, 20), (20, 15.5))
+    elif name == "sliders":
+        line((4, 7), (20, 7))
+        line((4, 12), (20, 12))
+        line((4, 17), (20, 17))
+        dot(9, 7, 2.6)
+        dot(15, 12, 2.6)
+        dot(7.5, 17, 2.6)
+    elif name == "chevron":
+        line((6, 9.5), (12, 15.5), (18, 9.5))
+    elif name == "sound":
+        pygame.draw.polygon(surf, c, [p(3, 9), p(7, 9), p(12, 4.5), p(12, 19.5), p(7, 15),
+                                      p(3, 15)])
+        arc(13, 12, 3.5, -50, 50, 12)
+        arc(13, 12, 7.5, -50, 50, 16)
+    elif name == "pointer":
+        pts = [(5, 3), (5, 19), (9.5, 15), (12.5, 21), (15, 20), (12, 14), (18, 14)]
+        line(*pts, closed=True)
+    elif name == "moon":
+        dot(11.5, 12.5, 8.5)
+        erase_circle(16, 8.5, 7)
+    elif name == "pulse":
+        line((2.5, 12), (7, 12), (9.5, 5.5), (14, 18.5), (16.5, 12), (21.5, 12))
+    elif name == "search":
+        ring(10.5, 10.5, 6.5)
+        line((15.5, 15.5), (20.5, 20.5))
+    elif name == "alert":
+        line((12, 3.5), (21.5, 20), (2.5, 20), closed=True)
+        line((12, 9.5), (12, 14))
+        dot(12, 17, 1.2)
+    elif name == "update":
+        arc(12, 12, 8, 70, 330, 28)
+        pygame.draw.polygon(surf, c, [p(16.2, 2.8), p(16.8, 9.5), p(10.8, 6.8)])
+    elif name == "check":
+        line((5, 12.5), (10, 17.5), (19.5, 7))
+    elif name == "fullscreen":
+        line((3.5, 9), (3.5, 3.5), (9, 3.5))
+        line((15, 3.5), (20.5, 3.5), (20.5, 9))
+        line((20.5, 15), (20.5, 20.5), (15, 20.5))
+        line((9, 20.5), (3.5, 20.5), (3.5, 15))
+    elif name == "menu":
+        line((4, 7), (20, 7))
+        line((4, 12), (20, 12))
+        line((4, 17), (20, 17))
+    elif name == "info":
+        ring(12, 12, 9.5)
+        line((12, 11), (12, 17))
+        dot(12, 7.6, 1.3)
+    return surf
+
+
+def icon(name, size, color=(255, 255, 255)):
+    """The icon as a surface of size x size pixels."""
+    size = max(8, int(size))
+    key = (name, size, tuple(color))
+    surf = ICON_CACHE.get(key)
+    if surf is None:
+        big = _icon_paint(name, size * 4, tuple(color))
+        surf = pygame.transform.smoothscale(big, (size, size))
+        ICON_CACHE[key] = surf
+    return surf
+
+
+def blit_icon(surface, name, center, size, color=(255, 255, 255), alpha=255):
+    surf = icon(name, size, color)
+    if alpha < 255:
+        surf = surf.copy()
+        surf.set_alpha(alpha)
+    surface.blit(surf, surf.get_rect(center=(int(center[0]), int(center[1]))))
+
+
 class Button:
     def __init__(self, rect, text, action, selected=False, kind="normal", enabled=True,
-                 dot=None, key=None):
+                 dot=None, key=None, icon=None, tip=None):
         self.dot = dot              # a small colour-code dot before the text
+        self.icon = icon            # name of a line icon before the text
+        self.tip = tip              # help text shown when the mouse rests on it
         self.menu = None            # opens this list (toolbar): drawn with an arrow
         self.rect = pygame.Rect(rect)
         self.text = text
@@ -1993,16 +2441,10 @@ class Button:
         total = label.get_width() + icon * 2.2
         left = rect.centerx - total / 2
         cy = rect.centery
-        if self.kind == "hero":                     # play triangle
-            points = [(left, cy - icon * 0.75), (left, cy + icon * 0.75), (left + icon * 1.3, cy)]
-            pygame.draw.polygon(surface, (255, 255, 255), points)
-        else:                                       # Wi-Fi arcs
-            cx = left + icon * 0.7
-            for i, r in enumerate((icon * 0.45, icon * 0.9, icon * 1.35)):
-                arc = pygame.Rect(0, 0, int(r * 2), int(r * 2))
-                arc.center = (int(cx), int(cy + icon * 0.6))
-                pygame.draw.arc(surface, (255, 255, 255), arc, 0.9, 2.25, 3)
-            pygame.draw.circle(surface, (255, 255, 255), (int(cx), int(cy + icon * 0.5)), 3)
+        name = self.icon or ("play" if self.kind == "hero" else "wifi")
+        size = int(icon * (2.0 if self.kind == "hero" else 1.7))
+        blit_icon(surface, name, (left + icon * 0.8 + 1, cy + 2), size, (0, 0, 0), 60)
+        blit_icon(surface, name, (left + icon * 0.8, cy), size)
         shadow = font.render(self.text, True, (0, 0, 0))
         shadow.set_alpha(70)
         surface.blit(shadow, (left + icon * 2.2 + 1, cy - label.get_height() // 2 + 2))
@@ -2070,7 +2512,9 @@ class Button:
             surface.blit(layer, rect.topleft)
             anim.moving = True
         text = self.text
-        room = rect.w - 12 - (16 if self.dot else 0) - (14 if self.menu else 0)
+        icon_size = int(min(22, rect.h * 0.5))
+        room = rect.w - 12 - (16 if self.dot else 0) - (14 if self.menu else 0) \
+            - (icon_size + 8 if self.icon else 0)
         if font.size(text)[0] > room:
             while len(text) > 1 and font.size(text + "...")[0] > room:
                 text = text[:-1]
@@ -2085,7 +2529,16 @@ class Button:
             else:
                 points = [(ax - 4, ay - 2), (ax + 4, ay - 2), (ax, ay + 3)]
             pygame.draw.polygon(surface, text_color, points)
-        if self.dot and self.enabled:
+        if self.icon and not text:
+            blit_icon(surface, self.icon, (center_x, rect.centery), icon_size,
+                      self.dot or text_color)
+        elif self.icon:
+            total = label.get_width() + icon_size + 8
+            left = center_x - total // 2
+            blit_icon(surface, self.icon, (left + icon_size / 2, rect.centery), icon_size,
+                      self.dot if (self.dot and self.enabled) else text_color)
+            surface.blit(label, label.get_rect(midleft=(left + icon_size + 8, rect.centery)))
+        elif self.dot and self.enabled:
             total = label.get_width() + 16
             left = center_x - total // 2
             pygame.draw.circle(surface, self.dot, (left + 5, rect.centery), 5)
@@ -2194,7 +2647,7 @@ class Mirror:
         self.home_since = time.monotonic()  # the menu slides in
         self.home_map = (1.0, 0, 0)     # menu page: scale and position
         self.home_height = 900
-        self.update = None              # (version, page) of a newer Release
+        self.update = None              # (version, page, setup, sha) of a newer Release
         self.wifi_found = None          # (serial, model) of the console on Wi-Fi
         self.models = {}
         self.fade_since = time.monotonic()  # fade from black between pages
@@ -2208,6 +2661,13 @@ class Mirror:
         self.toolbar_shown = False
         self.buttons = []
         self.info_lines = []            # results shown on the home screen
+        self.tips = []                  # (place, help text) shown on mouse rest
+        self.tip_since = None
+        self.show_more = bool(self.settings.get("show_more", False))
+        self.updater = None             # download of a new version
+        self.recording = False          # video recording running (F10)
+        self.record_since = 0.0
+        self.flash_since = 0.0          # white flash of a screenshot
         self.busy = ""                  # long task running (build, list)
 
         make_dpi_aware()
@@ -2258,7 +2718,7 @@ class Mirror:
         data = dict(self.settings)
         data.update(screen=self.screen_choice, layout=self.layout,
                     quality=self.quality, show_info=self.show_info,
-                    sound=self.sound, control=self.control,
+                    sound=self.sound, control=self.control, show_more=self.show_more,
                     console_screen=self.console_screen, refresh=self.refresh, lang=LANG,
                     sizes={k: list(v) for k, v in self.known_sizes.items()})
         data.pop("show_fps", None)
@@ -2678,23 +3138,6 @@ class Mirror:
         self.dirty = True
         self.save()
 
-    def device_text(self):
-        if not self.usb_checked:
-            return (tr("Looking for the console..."), MUTED)
-        if self.usb:
-            return (tr("Plugged in by USB: ready, best picture."), GOOD)
-        if self.wifi_found:
-            serial, model = self.wifi_found
-            name = model or tr("Console")
-            if model and "thor" in model.lower() and "ayn" not in model.lower():
-                name = "AYN " + model
-            return (tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
-                name=name, ip=serial.split(":")[0] if ":" in serial else serial), WIFI)
-        ip = self.args.ip or load_ip()
-        if ip:
-            return (tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip), WIFI)
-        return (tr("No console found. Plug it in by USB, or pair it without a cable."), BAD)
-
     def list_screens_task(self):
         def work():
             self.busy = "Reading the device's screens..."
@@ -2710,21 +3153,96 @@ class Mirror:
                     name = "Main screen" if index == 0 else (
                         "Bottom screen" if index == 1 else f"Screen {index + 1}")
                     size = " x ".join(map(str, sizes[screen_id])) if screen_id in sizes else "?"
-                    lines.append(f"{name}: {size}   (id {screen_id})")
+                    lines.append(f"{tr(name)}: {size}")
+                    log(f"{name}: {size} (id {screen_id})")
                 self.info_lines = lines or ["No screen found."]
             finally:
                 self.busy = ""
                 self.dirty = True
         threading.Thread(target=work, daemon=True).start()
 
+    def start_update(self):
+        if self.update and self.update[2] and (self.updater is None
+                                               or self.updater.state == "failed"):
+            log(f"Updating to {self.update[0]}")
+            self.updater = Updater(self.update[2], self.update[3])
+
+    def check_updater(self):
+        """Main loop: the new version is downloaded -> run its setup and quit."""
+        upd = self.updater
+        if upd and upd.state == "ready":
+            self.dirty = True
+            return not upd.install()
+        if upd and upd.state == "downloading":
+            self.dirty = True
+        return True
+
+    # -- screenshots (F9) and videos (F10) --------------------------------
+
+    def capture_name(self, view):
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        part = "" if len(self.views) == 1 else ("_top" if view.name == "main" else "_bottom")
+        return os.path.join(captures_folder(), f"ThorMirror_{stamp}{part}")
+
+    def take_screenshot(self):
+        if self.state != "mirror":
+            return
+        saved = 0
+        for view in self.views:
+            try:
+                saved += view.screenshot(self.capture_name(view) + ".png")
+            except Exception as exc:
+                log(f"Screenshot failed: {exc}")
+        if saved:
+            self.flash_since = time.monotonic()
+            self.toast(tr("Screenshot saved in Videos\\Thor Mirror") if saved == 1 else
+                       tr("{n} screenshots saved in Videos\\Thor Mirror").format(n=saved))
+            log(f"Screenshot: {saved} picture(s)")
+        else:
+            self.toast("No picture yet")
+
+    def is_recording(self):
+        return any(view.recorder for view in self.views)
+
+    def toggle_recording(self):
+        if self.state != "mirror":
+            return
+        if self.is_recording():
+            files = []
+            for view in self.views:
+                files += view.stop_recording()
+            seconds = int(time.monotonic() - self.record_since)
+            log(f"Recording stopped after {seconds} s: {files}")
+            self.toast(tr("Video saved in Videos\\Thor Mirror ({t})").format(
+                t=f"{seconds // 60}:{seconds % 60:02d}") if files
+                else tr("Nothing was recorded"), 4)
+            self.dirty = True
+            return
+        if not self.views or not any(v.has_picture() for v in self.views):
+            self.toast("No picture yet")
+            return
+        for view in self.views:
+            view.start_recording(self.capture_name(view))
+        self.record_since = time.monotonic()
+        self.toast(tr("Recording (F10 to stop). Picture only, no sound.") if len(self.views) == 1
+                   else tr("Recording, one video per screen (F10 to stop)."), 3.5)
+        self.dirty = True
+
+    def open_captures(self):
+        folder = captures_folder()
+        self.open_path(folder)
+
     def open_folder(self):
+        self.open_path(HERE)
+
+    def open_path(self, path):
         try:
             if os.name == "nt":
-                os.startfile(HERE)
+                os.startfile(path)
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", HERE])
+                subprocess.Popen(["open", path])
             else:
-                subprocess.Popen(["xdg-open", HERE])
+                subprocess.Popen(["xdg-open", path])
         except OSError:
             pass
 
@@ -2837,7 +3355,8 @@ class Mirror:
             lines.append(line)
         return lines
 
-    def segmented(self, page, key, rect, items, mouse, held, font=None, colors=None):
+    def segmented(self, page, key, rect, items, mouse, held, font=None, colors=None,
+                  tips=None):
         """A row of choices with a gold pill that slides to the chosen one.
         items: [(text, action, selected)]. Returns Buttons for the clicks."""
         font = font or (self.font if rect[3] >= 44 else self.small)
@@ -2851,6 +3370,8 @@ class Mirror:
             seg = pygame.Rect(int(x + 4 + i * each), y + 4, int(each), h - 8)
             button = Button(seg, text, action, kind="ghost")
             button.key = f"{key}:{i}"
+            if tips and i < len(tips):
+                self.add_tip(seg, tips[i])
             hover = self.anim.go(("hover", button.key), 1.0 if seg.collidepoint(mouse) else 0.0, 18)
             press = self.anim.go(("press", button.key),
                                  1.0 if (seg.collidepoint(mouse) and held) else 0.0, 30)
@@ -2907,13 +3428,86 @@ class Mirror:
                     self.anim.moving = True
         return buttons
 
+    def device_status(self):
+        """(icon, short text, colour, longer help) of the console, for the menu."""
+        if not self.usb_checked:
+            return ("search", tr("Looking for the console..."), MUTED, "")
+        if self.usb:
+            return ("usb", tr("Connected by USB"), GOOD,
+                    tr("Plugged in by USB: ready, best picture."))
+        if self.wifi_found:
+            serial, model = self.wifi_found
+            name = model or tr("Console")
+            if model and "thor" in model.lower() and "ayn" not in model.lower():
+                name = "AYN " + model
+            ip = serial.split(":")[0] if ":" in serial else serial
+            return ("wifi", tr("{name} on Wi-Fi").format(name=name), WIFI,
+                    tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
+                        name=name, ip=ip))
+        ip = self.args.ip or load_ip()
+        if ip:
+            return ("wifi", tr("Wi-Fi ({ip})").format(ip=ip), WIFI,
+                    tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip))
+        return ("alert", tr("No console found"), BAD,
+                tr("No console found. Plug it in by USB, or pair it without a cable."))
+
+    def device_text(self):
+        _, _, color, text = self.device_status()
+        return (text or tr("Looking for the console..."), color)
+
+    def add_tip(self, rect, text):
+        """Help text shown when the mouse rests on this place (page coordinates)."""
+        if text:
+            self.tips.append((pygame.Rect(rect), text))
+
+    def draw_tip(self, mouse, to_window=lambda r: r):
+        """The help bubble of the place under the mouse, after a short rest."""
+        now = time.monotonic()
+        found = None
+        for rect, text in reversed(self.tips):
+            if to_window(rect).collidepoint(mouse):
+                found = (text, to_window(rect))
+                break
+        if not found:
+            self.tip_since = None
+            return
+        text, rect = found
+        if self.tip_since is None or self.tip_since[0] != text:
+            self.tip_since = (text, now)
+        wait = now - self.tip_since[1] - 0.45
+        if wait < 0:
+            self.anim.moving = True
+            return
+        level = ease(min(1.0, wait / 0.15))
+        if level < 1:
+            self.anim.moving = True
+        win_w, win_h = self.window.get_size()
+        lines = self.wrap(text, self.small, 340)
+        surfs = [self.small.render(line, True, TEXT) for line in lines]
+        w = max(s.get_width() for s in surfs) + 28
+        h = sum(s.get_height() for s in surfs) + 18
+        x = min(max(8, mouse[0] - w // 2), win_w - w - 8)
+        y = rect.bottom + 8
+        if y + h > win_h - 8:
+            y = rect.top - h - 8
+        bubble = pygame.Surface((w, h + 8), pygame.SRCALPHA)
+        pygame.draw.rect(bubble, (0, 0, 0, 110), (2, 4, w - 2, h + 2), border_radius=12)
+        pygame.draw.rect(bubble, (40, 40, 50), (0, 0, w, h), border_radius=10)
+        pygame.draw.rect(bubble, (86, 86, 104), (0, 0, w, h), width=1, border_radius=10)
+        yy = 9
+        for surf in surfs:
+            bubble.blit(surf, (14, yy))
+            yy += surf.get_height()
+        bubble.set_alpha(int(255 * level))
+        self.window.blit(bubble, (x, y + int(4 * (1 - level))))
+
     def draw_home(self, mouse):
         win_w, win_h = self.window.get_size()
         self.window.fill(BG)
         now = time.monotonic()
         width = min(760, win_w - 40)
         page_w = width + 40
-        page = pygame.Surface((page_w, 1400), pygame.SRCALPHA)
+        page = pygame.Surface((page_w, 1600), pygame.SRCALPHA)
         content_h = self.home_height
         scale = min(1.0, (win_h - 20) / content_h)
         out_w, out_h = int(page_w * scale), int(content_h * scale)
@@ -2922,60 +3516,56 @@ class Mirror:
         if enter < 1:
             self.anim.moving = True
         oy += int(24 * (1 - enter))
+        window_mouse = mouse
         mouse = ((mouse[0] - ox) / scale, (mouse[1] - oy) / scale)
         self.home_map = (scale, ox, oy)
         held = pygame.mouse.get_pressed()[0]
         x, y = 20, 10
         half = (width - 20) // 2
         buttons = []
+        self.tips = []
 
-        def heading(text, at_x, at_y):
-            page.blit(self.font.render(tr(text), True, (200, 200, 212)), (at_x, at_y))
-
-        def hint(text, at_x, at_y, w, color=MUTED):
-            lines = self.wrap(text, self.small, w)
-            for i, line in enumerate(lines):
-                page.blit(self.small.render(line, True, color), (at_x, at_y + i * 22))
-            return len(lines) * 22
+        def heading(text, at_x, at_y, icon_name=None):
+            color = (200, 200, 212)
+            if icon_name:
+                blit_icon(page, icon_name, (at_x + 10, at_y + 15), 19, MUTED)
+                at_x += 28
+            page.blit(self.font.render(tr(text), True, color), (at_x, at_y))
 
         # Title, and the language at the top right
         title = self.title_font.render(APP, True, TEXT)
         page.blit(title, (x, y))
-        version = self.small.render(f"v{VERSION}  ·  {tr('made for the AYN Thor')}", True, MUTED)
-        page.blit(version, (x + title.get_width() + 14, y + 16))
-        buttons += self.segmented(page, "lang", (x + width - 120, y + 4, 120, 38), [
+        version = self.small.render(f"v{VERSION}", True, MUTED)
+        page.blit(version, (x + title.get_width() + 12, y + 17))
+        self.add_tip((x, y, title.get_width() + version.get_width() + 14, 44),
+                     tr("made for the AYN Thor"))
+        buttons += self.segmented(page, "lang", (x + width - 110, y + 4, 110, 38), [
             ("EN", lambda: self.set_lang("en"), LANG == "en"),
             ("FR", lambda: self.set_lang("fr"), LANG == "fr"),
         ], mouse, held)
-        y += 56
+        y += 58
 
-        # A new version on GitHub
-        if self.update:
-            version_new, url = self.update
-            pygame.draw.rect(page, (28, 52, 36), (x, y, width, 46), border_radius=10)
-            pygame.draw.rect(page, GOOD, (x, y, width, 46), width=1, border_radius=10)
-            page.blit(self.font.render(tr("New version {v} available").format(v=version_new),
-                                       True, GOOD), (x + 16, y + 10))
-            get = Button((x + width - 160, y + 6, 150, 34), tr("Download"),
-                         lambda: open_url(url), kind="go")
-            get.draw(page, self.small, mouse, self.anim, self.ripples, held)
-            buttons.append(get)
-            y += 58
-
-        # The console: a coloured dot that breathes
-        text, color = self.device_text()
-        pygame.draw.rect(page, PANEL, (x, y, width, 46), border_radius=10)
+        # The console: a short pill with an icon and a dot that breathes
+        icon_name, text, color, longer = self.device_status()
+        label = self.font.render(text, True, TEXT)
+        pill = pygame.Rect(x, y, label.get_width() + 78, 42)
+        pygame.draw.rect(page, PANEL, pill, border_radius=21)
+        pygame.draw.rect(page, mix(PANEL, color, 0.35), pill, width=1, border_radius=21)
         pulse = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 200).x
-        halo = pygame.Surface((30, 30), pygame.SRCALPHA)
-        pygame.draw.circle(halo, (*color, int(70 * pulse)), (15, 15), 7 + int(6 * pulse))
-        page.blit(halo, (x + 7, y + 8))
-        pygame.draw.circle(page, color, (x + 22, y + 23), 7)
-        page.blit(self.font.render(text, True, TEXT), (x + 42, y + 10))
+        halo = pygame.Surface((34, 34), pygame.SRCALPHA)
+        pygame.draw.circle(halo, (*color, int(55 * pulse)), (17, 17), 10 + int(6 * pulse))
+        page.blit(halo, (x + 6, y + 4))
+        blit_icon(page, icon_name, (x + 23, y + 21), 22, color)
+        page.blit(label, (x + 46, y + 21 - label.get_height() // 2))
+        self.add_tip(pill, longer)
         self.anim.moving = True
-        y += 64
+        # A new version on GitHub: a small green pill on the same line
+        if self.update:
+            buttons += self.draw_update_pill(page, pill.right + 12, y, x + width, mouse, held)
+        y += 58
 
         both = self.screen_choice == "both"
-        heading("Screen", x, y)
+        heading("Screen", x, y, "screens")
         y += 34
         buttons += self.segmented(page, "screen", (x, y, width, 50), [
             (tr("Main screen"), lambda: self.set_screen("main"), self.screen_choice == "main"),
@@ -2987,115 +3577,102 @@ class Mirror:
         open_level = self.anim.go("layout_row", 1.0 if both else 0.0, 14)
         if open_level > 0.01:
             row = pygame.Surface((width, 44), pygame.SRCALPHA)
+            saved = len(self.tips)
             row_buttons = self.segmented(row, "layout", (0, 0, width, 42), [
                 (tr("Stacked"), lambda: self.set_layout("stacked"), self.layout == "stacked"),
                 (tr("Side by side"), lambda: self.set_layout("side"), self.layout == "side"),
                 (tr("Thor view"), lambda: self.set_layout("thor"), self.layout == "thor"),
-            ], (mouse[0] - x, mouse[1] - y), held)
+            ], (mouse[0] - x, mouse[1] - y), held, tips=[
+                tr("Stacked, like on the console"), "",
+                tr("Thor view: the console's buttons light up when you press them")])
+            self.tips[saved:] = [(r.move(x, y), t) for r, t in self.tips[saved:]]
             row.set_alpha(int(255 * open_level))
             page.blit(row, (x, y))
             if open_level > 0.5:
                 for button in row_buttons:
                     button.rect.move_ip(x, y)
                 buttons += row_buttons
+            else:
+                del self.tips[saved:]
             y += int(52 * open_level)
         y += 8
 
-        heading("Quality", x, y)
+        heading("Quality", x, y, "pulse")
         y += 34
         buttons += self.segmented(page, "quality", (x, y, width, 50), [
             (tr(QUALITIES[q][0]), (lambda q=q: self.choose_quality(q)), self.quality == q)
             for q in QUALITY_ORDER
-        ], mouse, held, colors=[QUALITY_COLORS[q] for q in QUALITY_ORDER])
-        y += 56
-        label, _, usb, wifi = QUALITIES[self.quality]
-        y += hint(f"{tr(QUALITY_HINTS[self.quality])}   USB {usb} Mbit/s · Wi-Fi {wifi} Mbit/s",
-                  x, y, width) + 14
+        ], mouse, held, colors=[QUALITY_COLORS[q] for q in QUALITY_ORDER], tips=[
+            f"{tr(QUALITY_HINTS[q])}  USB {QUALITIES[q][2]} Mbit/s · Wi-Fi {QUALITIES[q][3]} Mbit/s"
+            for q in QUALITY_ORDER])
+        y += 66
 
-        # Two columns: sound | control, then console screen | refresh rate
-        def pair(left, right):
-            nonlocal y, buttons
-            (l_title, l_key, l_items, l_colors, l_hint), \
-                (r_title, r_key, r_items, r_colors, r_hint) = left, right
-            heading(l_title, x, y)
-            heading(r_title, x + half + 20, y)
-            y += 34
-            buttons += self.segmented(page, l_key, (x, y, half, 48), l_items, mouse, held,
-                                      colors=l_colors)
-            buttons += self.segmented(page, r_key, (x + half + 20, y, half, 48), r_items,
-                                      mouse, held, colors=r_colors)
-            y += 54
-            y += max(hint(tr(l_hint), x, y, half), hint(tr(r_hint), x + half + 20, y, half)) + 14
-
-        pair(("Sound", "sound", [
-                (tr("Console"), lambda: self.set_sound("console"), self.sound == "console"),
-                (tr("PC"), lambda: self.set_sound("pc"), self.sound == "pc"),
-                (tr("Both"), lambda: self.set_sound("both"), self.sound == "both")], None,
-              {"console": "Sound stays on the console.", "pc": "Sound on the PC only.",
-               "both": "Sound on the PC and the console."}[self.sound]),
-             ("Control from the PC", "control", [
-                (tr("Off"), lambda: self.set_control(False), not self.control),
-                (tr("On"), lambda: self.set_control(True), self.control)], [MUTED, GOOD],
-              "Mouse = touch, right click = Back." if self.control
-              else "The PC only shows the picture."))
-        pair(("Console screen", "console", [
-                (screen_label("on"), lambda: self.set_console_screen("on"),
-                 self.console_screen == "on"),
-                (screen_label("dark"), lambda: self.set_console_screen("dark"),
-                 self.console_screen == "dark"),
-                (screen_label("off"), lambda: self.set_console_screen("off"),
-                 self.console_screen == "off")],
-              [CONSOLE_SCREEN_COLORS[m] for m in ("on", "dark", "off")],
-              CONSOLE_SCREEN_HINTS[self.console_screen]),
-             ("Console refresh rate", "refresh", [
-                ("60 Hz", lambda: self.set_refresh(60), self.refresh == 60),
-                ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120)],
-              [REFRESH_COLORS[60], REFRESH_COLORS[120]],
-              "Cooler: the console heats much less." if self.refresh == 60
-              else "Smoother, but the console heats more."))
+        # More settings: closed by default, with a one-line summary
+        y = self.draw_more(page, x, y, width, half, mouse, held, buttons)
 
         if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
-            y += hint(tr("thor-mirror-server.jar is missing: sound on the PC, control and "
-                         "the console screen options will not work."), x, y, width, BAD) + 10
+            for line in self.wrap(tr("thor-mirror-server.jar is missing: sound on the PC, "
+                                     "control and the console screen options will not work."),
+                                  self.small, width):
+                page.blit(self.small.render(line, True, BAD), (x, y))
+                y += 22
+            y += 8
 
         # The two big buttons: Start, and Connect without a cable
         y += 6
-        gap = 28
-        start_w = int((width - gap) * 0.62)
+        gap = 20
+        start_w = int((width - gap) * 0.64)
         start = Button((x, y, start_w, 72), tr("Start"), self.start_mirror, kind="hero",
-                       enabled=not self.busy, key="Start")
+                       enabled=not self.busy, key="Start", icon="play")
         pair = Button((x + start_w + gap, y, width - start_w - gap, 72),
                       tr("Without a cable"), self.open_pair, kind="hero2",
-                      enabled=not self.busy, key="Pair")
+                      enabled=not self.busy, key="Pair", icon="wifi")
         start.draw(page, self.title_font, mouse, self.anim, self.ripples, held)
         pair.draw(page, self.font, mouse, self.anim, self.ripples, held)
+        self.add_tip(start.rect, tr("Enter / Space"))
+        self.add_tip(pair.rect, tr("Pair the console over Wi-Fi with a 6-digit code (once)."))
         buttons += [start, pair]
-        y += 94
+        y += 90
 
-        small_items = [(tr("Show the screens"), self.list_screens_task, False),
-                       (tr("Open the folder"), self.open_folder, False),
-                       (tr("Help"), self.toggle_help, self.show_help),
-                       (tr("Report a bug"), lambda: open_url(ISSUES_URL), False)]
-        if not FROZEN and os.name == "nt":
-            small_items.append((tr("Build console part"), self.build_server_task, False))
-            small_items.append((tr("Build the .exe"), self.build_exe_task, False))
-        row = row_of_buttons(x, y, width, 44, small_items)
-        for button in row:
+        # Small buttons with icons at the bottom
+        small_items = [("screens", tr("Screens"), self.list_screens_task,
+                        tr("Show the console's screens and their sizes")),
+                       ("camera", tr("Captures"), self.open_captures,
+                        tr("Screenshots (F9) and videos (F10)")),
+                       ("folder", tr("Folder"), self.open_folder,
+                        tr("The program's folder: settings and thor_mirror.log")),
+                       ("help", tr("Help"), self.toggle_help, tr("Shortcuts and tips (H)")),
+                       ("bug", tr("Report a bug"), lambda: open_url(ISSUES_URL),
+                        tr("Opens GitHub. Attach thor_mirror.log"))]
+        gap = 8
+        # each button as wide as its text needs, the room left shared evenly
+        needs = [self.small.size(text)[0] + 50 for _, text, _, _ in small_items]
+        extra = max(0, (width - gap * (len(small_items) - 1) - sum(needs)) // len(small_items))
+        bx = x
+        for i, (icon_name, text, action, tip) in enumerate(small_items):
+            each = needs[i] + extra
+            if i == len(small_items) - 1:
+                each = x + width - bx
+            button = Button((bx, y, each, 40), text, action,
+                            selected=(action == self.toggle_help and self.show_help),
+                            kind="small", key=f"foot:{icon_name}", icon=icon_name)
             button.enabled = not self.busy
             button.draw(page, self.small, mouse, self.anim, self.ripples, held)
-        buttons += row
-        y += 54
+            self.add_tip(button.rect, tip)
+            buttons.append(button)
+            bx += each + gap
+        y += 50
 
         if self.busy:
             dots = "." * (1 + int(now * 2.5) % 3)
             page.blit(self.small.render(tr(self.busy).rstrip(".") + dots, True, ACCENT), (x, y))
             y += 30
         for line in self.info_lines:
-            page.blit(self.small.render(tr(line), True, TEXT), (x, y))
+            page.blit(self.small.render(tr(line), True, MUTED), (x, y))
             y += 26
 
         self.home_height = y + 10
-        crop = page.subsurface((0, 0, page_w, min(1400, self.home_height)))
+        crop = page.subsurface((0, 0, page_w, min(1600, self.home_height)))
         if scale < 0.999:
             crop = pygame.transform.smoothscale(crop, (int(page_w * scale),
                                                        int(crop.get_height() * scale)))
@@ -3104,6 +3681,174 @@ class Mirror:
             crop.set_alpha(int(255 * enter))
         self.window.blit(crop, (ox, oy))
         self.buttons = buttons
+        if not held and not self.show_help:
+            self.draw_tip(window_mouse, lambda r: pygame.Rect(
+                ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale))
+
+    def more_summary(self):
+        sound = tr({"console": "Console", "pc": "PC", "both": "Both"}[self.sound])
+        return "   ·   ".join([
+            f"{tr('Sound')}: {sound}",
+            f"{tr('Control')}: {tr('On' if self.control else 'Off')}",
+            f"{tr('Screen')}: {screen_label(self.console_screen)}",
+            f"{self.refresh} Hz"])
+
+    def toggle_more(self):
+        self.show_more = not self.show_more
+        self.save()
+
+    def draw_more(self, page, x, y, width, half, mouse, held, buttons):
+        """"More settings": a bar that opens (sound, control, console screen,
+        refresh rate). Closed, it only shows a one-line summary."""
+        bar = pygame.Rect(x, y, width, 46)
+        hover = self.anim.go(("hover", "more"), 1.0 if bar.collidepoint(mouse) else 0.0, 18)
+        level = self.anim.go("more", 1.0 if self.show_more else 0.0, 14)
+        pygame.draw.rect(page, mix(PANEL, HOVER, 0.35 * hover), bar, border_radius=12)
+        blit_icon(page, "sliders", (x + 24, y + 23), 20, MUTED)
+        name = self.font.render(tr("More settings"), True, TEXT)
+        page.blit(name, (x + 44, y + 23 - name.get_height() // 2))
+        summary_alpha = int(255 * (1 - level))
+        if summary_alpha > 5:
+            room = width - name.get_width() - 110
+            text = self.more_summary()
+            while text and self.small.size(text)[0] > room:
+                text = text[:-2].rstrip() + "…" if not text.endswith("…") else text[:-2] + "…"
+            summary = self.small.render(text, True, MUTED)
+            summary.set_alpha(summary_alpha)
+            page.blit(summary, (bar.right - 46 - summary.get_width(),
+                                y + 23 - summary.get_height() // 2))
+        chevron = icon("chevron", 20, MUTED)
+        chevron = pygame.transform.rotate(chevron, 180 * level)
+        page.blit(chevron, chevron.get_rect(center=(bar.right - 24, y + 23)))
+        button = Button(bar, "", self.toggle_more, kind="ghost", key="more")
+        buttons.append(button)
+        self.ripple_on(page, bar, "more", 12)
+        y += 54
+        if level < 0.01:
+            return y + 4
+
+        # The settings, drawn on their own layer that unrolls
+        layer = pygame.Surface((width, 420), pygame.SRCALPHA)
+        local = (mouse[0] - x, mouse[1] - y)
+        inner = []
+        saved = len(self.tips)
+        yy = 4
+
+        def pair(left, right):
+            nonlocal yy
+            for (title, icon_name, key, items, colors, tips), lx in (
+                    (left, 0), (right, half + 20)):
+                blit_icon(layer, icon_name, (lx + 10, yy + 15), 19, MUTED)
+                layer.blit(self.font.render(tr(title), True, (200, 200, 212)), (lx + 28, yy))
+                inner.extend(self.segmented(layer, key, (lx, yy + 34, half, 46), items, local,
+                                            held, colors=colors, tips=tips))
+            yy += 94
+
+        pair(("Sound", "sound", "sound", [
+                (tr("Console"), lambda: self.set_sound("console"), self.sound == "console"),
+                (tr("PC"), lambda: self.set_sound("pc"), self.sound == "pc"),
+                (tr("Both"), lambda: self.set_sound("both"), self.sound == "both")], None,
+              [tr("Sound stays on the console."), tr("Sound on the PC only."),
+               tr("Sound on the PC and the console.")]),
+             ("Control from the PC", "pointer", "control", [
+                (tr("Off"), lambda: self.set_control(False), not self.control),
+                (tr("On"), lambda: self.set_control(True), self.control)], [MUTED, GOOD],
+              [tr("The PC only shows the picture."),
+               tr("Mouse = touch, right click = Back.")]))
+        pair(("Console screen", "moon", "console", [
+                (screen_label(m), (lambda m=m: self.set_console_screen(m)),
+                 self.console_screen == m) for m in ("on", "dark", "off")],
+              [CONSOLE_SCREEN_COLORS[m] for m in ("on", "dark", "off")],
+              [tr(CONSOLE_SCREEN_HINTS[m]) for m in ("on", "dark", "off")]),
+             ("Console refresh rate", "pulse", "refresh", [
+                ("60 Hz", lambda: self.set_refresh(60), self.refresh == 60),
+                ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120)],
+              [REFRESH_COLORS[60], REFRESH_COLORS[120]],
+              [tr("Cooler: the console heats much less."),
+               tr("Smoother, but the console heats more.")]))
+        if not FROZEN and os.name == "nt":
+            dev = row_of_buttons(0, yy, width, 40, [
+                (tr("Build console part"), self.build_server_task, False),
+                (tr("Build the .exe"), self.build_exe_task, False)])
+            for b in dev:
+                b.kind = "small"
+                b.enabled = not self.busy
+                b.draw(layer, self.small, local, self.anim, self.ripples, held)
+            inner.extend(dev)
+            yy += 50
+        full = yy + 4
+        shown = int(full * ease(level))
+        if level < 0.999:
+            self.anim.moving = True
+        part = layer.subsurface((0, 0, width, max(1, shown))).copy()
+        part.set_alpha(int(255 * level))
+        page.blit(part, (x, y))
+        if level > 0.5:
+            for b in inner:
+                b.rect.move_ip(x, y)
+            buttons.extend(inner)
+            self.tips[saved:] = [(r.move(x, y), t) for r, t in self.tips[saved:]]
+        else:
+            del self.tips[saved:]
+        return y + shown + 6
+
+    def ripple_on(self, page, rect, key, radius):
+        now = time.monotonic()
+        for rkey, pos, start in self.ripples:
+            if rkey != key:
+                continue
+            progress = (now - start) / 0.45
+            if 0 <= progress < 1:
+                layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+                pygame.draw.circle(layer, (255, 255, 255, int(50 * (1 - progress))),
+                                   (pos[0] - rect.x, pos[1] - rect.y),
+                                   int(rect.w * (0.1 + 0.9 * ease(progress))))
+                mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+                pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(),
+                                 border_radius=radius)
+                layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+                page.blit(layer, rect.topleft)
+                self.anim.moving = True
+
+    def draw_update_pill(self, page, left, y, right, mouse, held):
+        """New version on GitHub: a green pill, with Update (installed copy:
+        download and install by itself) or Download (opens the page)."""
+        version_new = self.update[0]
+        upd = self.updater
+        if upd and upd.state == "downloading":
+            text = tr("Downloading {v}... {p}%").format(v=version_new, p=int(upd.progress * 100))
+        elif upd and upd.state == "failed":
+            text = tr("Update failed")
+        elif upd and upd.state in ("ready", "installing"):
+            text = tr("Installing {v}...").format(v=version_new)
+        else:
+            text = tr("Version {v}").format(v=version_new)
+        label = self.small.render(text, True, GOOD)
+        busy = upd is not None and upd.state in ("downloading", "ready", "installing")
+        can_install = installed_copy() and bool(self.update[2])
+        action_text = tr("Update") if can_install else tr("Download")
+        button_w = self.small.size(action_text)[0] + 52
+        w = min(right - left, label.get_width() + (60 if busy else 66 + button_w))
+        rect = pygame.Rect(right - w, y, w, 42)
+        pygame.draw.rect(page, (26, 50, 34), rect, border_radius=21)
+        pygame.draw.rect(page, mix((26, 50, 34), GOOD, 0.6), rect, width=1, border_radius=21)
+        blit_icon(page, "update", (rect.x + 22, rect.centery), 18, GOOD)
+        page.blit(label, (rect.x + 40, rect.centery - label.get_height() // 2))
+        if upd and upd.state == "downloading":
+            bar = pygame.Rect(rect.x + 16, rect.bottom - 7, rect.w - 32, 3)
+            pygame.draw.rect(page, (40, 70, 50), bar, border_radius=2)
+            pygame.draw.rect(page, GOOD, (bar.x, bar.y, int(bar.w * upd.progress), 3),
+                             border_radius=2)
+            self.anim.moving = True
+        self.add_tip(rect, upd.error if (upd and upd.state == "failed" and upd.error)
+                     else tr("New version {v} available").format(v=version_new))
+        if busy:
+            return []
+        button = Button((rect.right - button_w - 6, y + 5, button_w, 32), action_text,
+                        self.start_update if can_install else (lambda: open_url(self.update[1])),
+                        kind="go", key="update", icon="download")
+        button.draw(page, self.small, mouse, self.anim, self.ripples, held)
+        return [button]
 
     # -- connect without a cable (wireless debugging) ---------------------
 
@@ -3486,11 +4231,26 @@ class Mirror:
                    CONSOLE_SCREEN_COLORS[self.console_screen] if self.console_screen != "on"
                    else None, "t:console"),
                   (tr("Window") if self.fullscreen else tr("Full screen"),
-                   self.toggle_fullscreen, False, None, "t:full")]
+                   self.toggle_fullscreen, False, None, "t:full"),
+                  ("", self.take_screenshot, False, None, "t:shot")]
+        if self.is_recording():
+            seconds = int(time.monotonic() - self.record_since)
+            items.append((f"{seconds // 60}:{seconds % 60:02d}", self.toggle_recording, False,
+                          BAD, "t:rec"))
+        else:
+            items.append(("", self.toggle_recording, False, BAD, "t:rec"))
+        icons = {"t:menu": "menu", "t:full": "fullscreen", "t:shot": "camera",
+                 "t:rec": "stop" if self.is_recording() else "record"}
+        tips = {"t:shot": tr("Screenshot (F9)"),
+                "t:rec": tr("Stop the video (F10)") if self.is_recording()
+                else tr("Record a video (F10)"),
+                "t:full": "F11", "t:menu": "Esc"}
         gap, height = 8, 40
-        widths = [max(96, self.small.size(text)[0] + (38 if dot else 26))
+        widths = [(48 if not text else
+                   max(96, self.small.size(text)[0] + (38 if dot else 26)
+                       + (26 if key in icons else 0)))
                   + (14 if isinstance(action, str) else 0)
-                  for text, action, _, dot, _ in items]
+                  for text, action, _, dot, key in items]
         rows, row, used = [], [], 0
         for item, w in zip(items, widths):
             if row and used + gap + w > win_w - 20:
@@ -3509,7 +4269,8 @@ class Mirror:
                 if menu:                  # opens a list to choose directly
                     action = (lambda m=menu: self.toggle_dropdown(m))
                     selected = self.dropdown is not None and self.dropdown[0] == menu
-                button = Button((x, y, w, height), text, action, selected, dot=dot, key=key)
+                button = Button((x, y, w, height), text, action, selected, dot=dot, key=key,
+                                icon=icons.get(key), tip=tips.get(key))
                 button.menu = menu
                 buttons.append(button)
                 x += w + gap
@@ -3646,8 +4407,16 @@ class Mirror:
             self.draw_loading(win_w, win_h)
         else:
             self.draw_screens()
+        flash = (time.monotonic() - self.flash_since) / 0.35
+        if flash < 1:                       # screenshot: a short white flash
+            veil = pygame.Surface((win_w, win_h))
+            veil.fill((255, 255, 255))
+            veil.set_alpha(int(150 * (1 - ease(flash))))
+            self.window.blit(veil, (0, 0))
+            self.anim.moving = True
         self.draw_indicator(win_w, win_h)
         self.buttons = []
+        self.tips = []
         level = self.anim.go("toolbar", 1.0 if self.toolbar_shown else 0.0, 16)
         if level > 0.01:
             bar_h = getattr(self, "toolbar_height", 58)
@@ -3663,6 +4432,9 @@ class Mirror:
             if self.toolbar_shown:
                 # the open list first: it lies over the picture and the toolbar
                 self.buttons = listed + buttons
+                if not self.dropdown and not held:
+                    self.tips = [(b.rect, b.tip) for b in buttons if b.tip]
+                    self.draw_tip(mouse)
         else:
             self.dropdown = None
 
@@ -3808,7 +4580,11 @@ class Mirror:
                 dot, link = WIFI, "Wi-Fi"
             else:
                 dot, link = (120, 120, 135), "..."
-            parts = [(link, dot),
+            parts = []
+            if self.is_recording():
+                seconds = int(now - self.record_since)
+                parts.append((f"REC {seconds // 60}:{seconds % 60:02d}", BAD))
+            parts += [(link, dot),
                      (tr(QUALITIES[self.quality][0]), QUALITY_COLORS[self.quality]),
                      (f"{self.refresh} Hz", REFRESH_COLORS[self.refresh])]
             if self.mode and not switching:
@@ -3870,6 +4646,10 @@ class Mirror:
                 and self.pad_animating():
             self.dirty = True
         if self.animating:
+            self.dirty = True
+        if self.state == "mirror" and self.views and self.is_recording() \
+                and int(now) != getattr(self, "rec_tick", None):
+            self.rec_tick = int(now)        # the recording clock
             self.dirty = True
         if not self.dirty:
             return
@@ -4470,7 +5250,8 @@ class Mirror:
             if action == 0:
                 self.paste_from_pc()
             return True
-        if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE):
+        if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE,
+                                                    pygame.K_F9, pygame.K_F10):
             return False
         code = ANDROID_KEYS.get(event.key)
         if code is None:
@@ -4516,6 +5297,10 @@ class Mirror:
             self.toggle_help()
         elif key == pygame.K_F11:
             self.toggle_fullscreen()
+        elif key == pygame.K_F9:
+            self.take_screenshot()
+        elif key == pygame.K_F10:
+            self.toggle_recording()
         elif self.state == "home":
             if key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
                 self.start_mirror()
@@ -4550,6 +5335,8 @@ class Mirror:
                 if not self.handle_events():
                     break
                 self.check_copies()
+                if not self.check_updater():
+                    break
                 if self.state == "mirror":
                     self.watch_connection()
                     self.keep_streaming()
