@@ -2098,6 +2098,8 @@ FR = {
     "Opening {name}...": "Ouverture de {name}...",
     "Could not open {name}": "Impossible d'ouvrir {name}",
     "Apps": "Applis",
+    "Drag to move the panel": "Glisse pour déplacer le panneau",
+    "Open on:": "Ouvrir sur :",
     "More": "Plus",
     "Gamepad: waiting for the control of the console...":
         "Manette : en attente du contrôle de la console...",
@@ -3100,6 +3102,9 @@ class Mirror:
         if self.apps_tab not in ("games", "all"):
             self.apps_tab = "games"
         self.apps_target = 1 if self.settings.get("apps_screen") == 1 else 0
+        self.apps_pos = None            # where the panel was dragged
+        self.apps_drag = None
+        self.apps_header = pygame.Rect(0, 0, 0, 0)
         self.busy = ""                  # long task running (build, list)
 
         make_dpi_aware()
@@ -3948,25 +3953,39 @@ class Mirror:
     def draw_apps(self, mouse):
         """The console's games and apps: click one to open it on the console."""
         win_w, win_h = self.window.get_size()
-        veil = pygame.Surface((win_w, win_h), pygame.SRCALPHA)
-        veil.fill((0, 0, 0, 190))
-        self.window.blit(veil, (0, 0))
         held = pygame.mouse.get_pressed()[0]
-        width, height = min(960, win_w - 30), win_h - 40
-        x, y = (win_w - width) // 2, 20
+        self.tips = []
+        # A side panel that can be dragged by its title: the game stays in view
+        width, height = min(640, win_w - 20), min(win_h - 20, 900)
+        if self.apps_pos is None:
+            self.apps_pos = (win_w - width - 12, (win_h - height) // 2)
+        x = int(min(max(0, self.apps_pos[0]), win_w - width))
+        y = int(min(max(0, self.apps_pos[1]), win_h - 60))
+        self.apps_pos = (x, y)
         panel = pygame.Rect(x, y, width, height)
-        round_rect(self.window, (26, 26, 33), panel, border_radius=16)
+        shadow = pygame.Surface((width + 24, height + 24), pygame.SRCALPHA)
+        round_rect(shadow, (0, 0, 0, 110), shadow.get_rect(), border_radius=24)
+        self.window.blit(shadow, (x - 12, y - 6))
+        round_rect(self.window, (24, 24, 30), panel, border_radius=16)
         round_rect(self.window, (78, 78, 94), panel, width=1, border_radius=16)
+        self.apps_header = pygame.Rect(x, y, width - 64, 62)
+        grip = self.apps_header.collidepoint(mouse) or self.apps_drag is not None
+        for gx in (0, 6):
+            for gy in (0, 6, 12):
+                aa_circle(self.window, ACCENT if grip else (90, 90, 104),
+                          (x + 16 + gx, y + 25 + gy), 2)
         buttons = []
-        blit_icon(self.window, "grid", (x + 36, y + 36), 26, ACCENT)
-        self.window.blit(self.title_font.render(tr("Apps"), True, TEXT), (x + 60, y + 14))
+        blit_icon(self.window, "grid", (x + 50, y + 36), 26, ACCENT)
+        self.window.blit(self.title_font.render(tr("Apps"), True, TEXT), (x + 74, y + 14))
+        if grip:
+            self.add_tip(self.apps_header, tr("Drag to move the panel"))
         close = Button((x + width - 56, y + 14, 42, 42), "", self.close_apps, kind="small",
                        key="apps:close", icon="close")
         close.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
         buttons.append(close)
         # search box, tabs, which screen
         bar_y = y + 70
-        box = pygame.Rect(x + 20, bar_y, int(width * 0.36), 42)
+        box = pygame.Rect(x + 20, bar_y, int(width * 0.52), 42)
         round_rect(self.window, (38, 38, 48), box, border_radius=10)
         blit_icon(self.window, "search", (box.x + 20, box.centery), 18, MUTED)
         caret = "|" if int(time.monotonic() * 2) % 2 == 0 else " "
@@ -3974,19 +3993,25 @@ class Mirror:
         self.window.blit(self.small.render(text, True, TEXT if self.apps_query else MUTED),
                          (box.x + 38, box.centery - 11))
         self.anim.moving = True
-        tabs_x = box.right + 14
-        buttons += self.segmented(self.window, "apps_tab", (tabs_x, bar_y, 220, 42), [
+        tabs_x = box.right + 12
+        buttons += self.segmented(self.window, "apps_tab",
+                                  (tabs_x, bar_y, x + width - 20 - tabs_x, 42), [
             (tr("Games"), lambda: self.set_apps_tab("games"), self.apps_tab == "games"),
             (tr("All"), lambda: self.set_apps_tab("all"), self.apps_tab == "all"),
         ], mouse, held)
+        bar_y += 52
         if len(self.apps_screens) > 1:
+            label = self.small.render(tr("Open on:"), True, MUTED)
+            self.window.blit(label, (x + 22, bar_y + 21 - label.get_height() // 2))
+            left = x + 30 + label.get_width()
             buttons += self.segmented(self.window, "apps_screen",
-                                      (tabs_x + 234, bar_y, x + width - 20 - tabs_x - 234, 42), [
+                                      (left, bar_y, x + width - 20 - left, 42), [
                 (tr("Top screen"), lambda: self.set_apps_target(0), self.apps_target == 0),
                 (tr("Bottom screen"), lambda: self.set_apps_target(1), self.apps_target == 1),
             ], mouse, held)
+            bar_y += 52
         # the grid
-        area = pygame.Rect(x + 12, bar_y + 56, width - 24, height - (bar_y - y) - 66)
+        area = pygame.Rect(x + 12, bar_y + 6, width - 24, y + height - bar_y - 16)
         if self.apps_loading:
             dots = "." * (1 + int(time.monotonic() * 2.5) % 3)
             label = self.font.render(tr("Reading the console's apps") + dots, True, MUTED)
@@ -4001,7 +4026,7 @@ class Mirror:
             self.window.blit(label, label.get_rect(center=area.center))
             self.buttons = buttons
             return
-        tile_w, tile_h = 132, 128
+        tile_w, tile_h = 148, 136
         cols = max(1, area.w // tile_w)
         tile_w = area.w // cols
         rows = (len(apps) + cols - 1) // cols
@@ -4030,24 +4055,49 @@ class Mirror:
                            border_radius=14)
                 letter = self.font.render(app["label"][:1].upper(), True, TEXT)
                 self.window.blit(letter, letter.get_rect(center=(inner.centerx, icon_y + 32)))
-            lines = self.wrap(app["label"], self.small, inner.w - 8)[:2]
-            if len(self.wrap(app["label"], self.small, inner.w - 8)) > 2:
-                lines[1] = lines[1][:max(1, len(lines[1]) - 2)] + "…"
+            lines = self.label_lines(app["label"], self.small, inner.w - 10, 2)
             for j, line in enumerate(lines):
-                label = self.small.render(line, True, TEXT)
+                label = self.small.render(line, True, TEXT if lift < 0.5 else (255, 255, 255))
                 self.window.blit(label, label.get_rect(midtop=(inner.centerx,
                                                                icon_y + 70 + j * 20)))
+            if hover and any(part.endswith("…") for part in lines):
+                self.add_tip(inner, app["label"])
             if area.colliderect(tile):
                 visible = tile.clip(area)
                 buttons.append(Button(visible, "", (lambda a=app: self.launch_app(a)),
                                       kind="ghost", key="app:" + app["component"]))
         self.window.set_clip(clip)
+        if not held:
+            self.draw_tip(mouse)
         if max_scroll:
             bar_h = max(30, int(area.h * area.h / (rows * tile_h)))
             bar_y2 = area.y + int((area.h - bar_h) * scroll / max_scroll)
             round_rect(self.window, (70, 70, 86), (area.right - 4, bar_y2, 4, bar_h),
                        border_radius=2)
         self.buttons = buttons
+
+    def label_lines(self, text, font, width, most):
+        """Text on at most `most` lines; long words are cut, the end gets "…"."""
+        lines, line = [], ""
+        for word in text.split():
+            if font.size(word)[0] > width:          # a word longer than the line
+                while len(word) > 1 and font.size(word + "…")[0] > width:
+                    word = word[:-1]
+                word += "…"
+            test = f"{line} {word}".strip()
+            if font.size(test)[0] <= width:
+                line = test
+            else:
+                lines.append(line)
+                line = word
+        if line:
+            lines.append(line)
+        if len(lines) > most:
+            last = lines[most - 1]
+            while last and font.size(last + "…")[0] > width:
+                last = last[:-1]
+            lines = lines[:most - 1] + [last.rstrip() + "…"]
+        return lines
 
     def set_apps_tab(self, tab):
         self.apps_tab = tab
@@ -6081,6 +6131,10 @@ class Mirror:
         return 1 if names == ["bottom"] else 0
 
     def mouse_down(self, event):
+        if self.apps_open and event.button == 1 and not self.pad_setup \
+                and self.apps_header.collidepoint(event.pos):
+            self.apps_drag = (event.pos[0] - self.apps_pos[0], event.pos[1] - self.apps_pos[1])
+            return
         if self.apps_open or self.pad_setup:
             if event.button == 1:
                 self.click(event.pos)
@@ -6106,6 +6160,10 @@ class Mirror:
             self.click(event.pos)
 
     def mouse_move(self, event):
+        if self.apps_drag is not None:
+            self.apps_pos = (event.pos[0] - self.apps_drag[0], event.pos[1] - self.apps_drag[1])
+            self.dirty = True
+            return
         if self.pressed and self.controlling():
             index, (w, h, x, y) = self.pressed
             fx = min(1.0, max(0.0, (event.pos[0] - x) / w))
@@ -6113,6 +6171,9 @@ class Mirror:
             self.companion.touch(2, index, fx, fy)
 
     def mouse_up(self, event):
+        if self.apps_drag is not None and event.button == 1:
+            self.apps_drag = None
+            return
         if event.button == 1 and self.pressed:
             index, (w, h, x, y) = self.pressed
             self.pressed = None
