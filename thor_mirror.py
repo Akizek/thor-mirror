@@ -1088,8 +1088,11 @@ EVDEV_KEYS = {"BTN_A": 0x130, "BTN_SOUTH": 0x130, "BTN_GAMEPAD": 0x130,
               "BTN_DPAD_RIGHT": 0x223}
 EVDEV_ABS = {"ABS_X": 0, "ABS_Y": 1, "ABS_Z": 2, "ABS_RX": 3, "ABS_RY": 4, "ABS_RZ": 5,
              "ABS_GAS": 9, "ABS_BRAKE": 10, "ABS_HAT0X": 16, "ABS_HAT0Y": 17}
-# keyboard-gamepad buttons -> Linux codes
-PAD_EVDEV_KEYS = {"a": 0x130, "b": 0x131, "x": 0x133, "y": 0x134, "l1": 0x136,
+# keyboard-gamepad buttons -> Linux codes. The letters are the ones printed on
+# the AYN Thor, so they send the codes of its own buttons (see PAD_KEYS):
+# A (right) = BTN_EAST, B (bottom) = BTN_SOUTH, X (top) = BTN_WEST/0x134,
+# Y (left) = BTN_NORTH/0x133.
+PAD_EVDEV_KEYS = {"a": 0x131, "b": 0x130, "x": 0x134, "y": 0x133, "l1": 0x136,
                   "r1": 0x137, "l3": 0x13d, "r3": 0x13e, "start": 0x13b, "select": 0x13a}
 
 
@@ -2425,7 +2428,9 @@ def gradient_rect(surface, rect, top, bottom, radius):
 PAD_ACTIONS = [
     ("up", "D-pad up", 19, 82), ("down", "D-pad down", 20, 81),
     ("left", "D-pad left", 21, 80), ("right", "D-pad right", 22, 79),
-    ("a", "A", 96, 14), ("b", "B", 97, 15), ("x", "X", 99, 13), ("y", "Y", 100, 12),
+    # A, B, X, Y as printed on the AYN Thor (A right, B bottom, X top, Y left):
+    # each one sends what the console's own button with that letter sends.
+    ("a", "A", 97, 14), ("b", "B", 96, 15), ("x", "X", 100, 13), ("y", "Y", 99, 12),
     ("l1", "L1", 102, 20), ("r1", "R1", 103, 8), ("l2", "L2", 104, 30), ("r2", "R2", 105, 32),
     ("l3", "L3", 106, 6), ("r3", "R3", 107, 16),
     ("start", "Start", 108, 40), ("select", "Select", 109, 43),
@@ -2434,7 +2439,7 @@ PAD_ACTIONS = [
     ("rs_up", "Right stick up", None, 96), ("rs_down", "Right stick down", None, 90),
     ("rs_left", "Right stick left", None, 92), ("rs_right", "Right stick right", None, 94),
 ]
-PAD_CODES = {name: code for name, _, code, _ in PAD_ACTIONS}
+PAD_ANDROID_KEYS = {name: code for name, _, code, _ in PAD_ACTIONS}
 PAD_DEFAULTS = {name: scan for name, _, _, scan in PAD_ACTIONS}
 PAD_LABELS = {name: label for name, label, _, _ in PAD_ACTIONS}
 
@@ -2482,7 +2487,7 @@ def read_apps(serial):
         raise RuntimeError("thor-mirror-server.jar is missing")
     adb("-s", serial, "push", jar, SERVER_REMOTE, timeout=30)
     out = adb("-s", serial, "shell",
-              f"CLASSPATH={SERVER_REMOTE} app_process / com.thormirror.Apps", timeout=60)
+              f"CLASSPATH={SERVER_REMOTE} app_process / com.thormirror.Apps", timeout=120)
     apps, icons, screens = [], {}, []
     for line in out.splitlines():
         parts = line.rstrip("\r").split("\t")
@@ -2497,13 +2502,17 @@ def read_apps(serial):
             icons[parts[1]] = parts[2]
         elif parts[0].startswith(("ERR", "INFO")):
             log(f"App list on the device: {line.strip()}")
+    bad = 0
     for app in apps:
         data = icons.get(app["component"])
         if data:
             try:
                 app["icon"] = pygame.image.load(io.BytesIO(base64.b64decode(data)), "icon.png")
-            except Exception:
-                pass
+            except Exception as e:
+                bad += 1
+                if bad <= 3:
+                    log(f"App icon of {app['component']} not readable ({len(data)} chars): {e}")
+    log(f"App icons: {len(icons)} received, {sum('icon' in a for a in apps)} shown")
     # the same app can have two entries: keep one
     seen, unique = set(), []
     for app in apps:
@@ -3672,7 +3681,7 @@ class Mirror:
                 return
         elif not self.pad_device_busy and self.pad_device_serial != self.serial:
             self.find_pad_device()
-        code = PAD_CODES.get(name)
+        code = PAD_ANDROID_KEYS.get(name)
         if code is not None:
             companion.pad_key(0 if down else 1, self.key_screen(), code)
         if code is None or name in ("l2", "r2"):

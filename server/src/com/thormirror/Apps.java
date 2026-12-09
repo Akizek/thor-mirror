@@ -77,6 +77,9 @@ public final class Apps {
         } catch (Throwable t) {
             System.out.println("ERR " + Server.describe(t));
         }
+        if (icons) {
+            System.out.println("INFO icons made: " + iconsMade + ", missing: " + iconsMissing);
+        }
         System.out.println("END");
         System.out.flush();
         System.exit(0);
@@ -95,18 +98,46 @@ public final class Apps {
     }
 
     private static int iconFailures;
+    private static int iconsMade;
+    private static int iconsMissing;
 
+    /** The app's icon as a PNG in base64, or null. Several ways are tried one
+     *  after the other, because some launchers and Android builds give
+     *  icons that one way cannot draw. */
     private static String icon(ResolveInfo info, PackageManager pm) {
-        Drawable drawable;
+        Drawable[] drawables = new Drawable[3];
+        String[] names = {"activity icon", "app icon", "unbadged icon"};
         try {
-            drawable = info.loadIcon(pm);
+            drawables[0] = info.loadIcon(pm);
         } catch (Throwable t) {
-            failed(info, "load", t);
-            return null;
+            failed(info, names[0], t);
         }
-        if (drawable == null) {
-            return null;
+        try {
+            drawables[1] = pm.getApplicationIcon(info.activityInfo.applicationInfo);
+        } catch (Throwable t) {
+            failed(info, names[1], t);
         }
+        try {
+            drawables[2] = info.activityInfo.loadUnbadgedIcon(pm);
+        } catch (Throwable t) {
+            failed(info, names[2], t);
+        }
+        for (int i = 0; i < drawables.length; i++) {
+            Drawable drawable = drawables[i];
+            if (drawable == null) {
+                continue;
+            }
+            String png = toPng(info, names[i], drawable);
+            if (png != null) {
+                iconsMade++;
+                return png;
+            }
+        }
+        iconsMissing++;
+        return null;
+    }
+
+    private static String toPng(ResolveInfo info, String name, Drawable drawable) {
         Bitmap bitmap = null;
         // Adaptive icons (most apps since Android 8): their two layers are drawn
         // one after the other, clipped to a rounded square.
@@ -114,7 +145,10 @@ public final class Apps {
             try {
                 bitmap = adaptive((AdaptiveIconDrawable) drawable);
             } catch (Throwable t) {
-                failed(info, "adaptive", t);
+                failed(info, name + ", adaptive", t);
+            }
+            if (bitmap != null && empty(bitmap)) {
+                bitmap = null;
             }
         }
         if (bitmap == null) {
@@ -124,19 +158,38 @@ public final class Apps {
                 drawable.setBounds(0, 0, ICON_SIZE, ICON_SIZE);
                 drawable.draw(canvas);
             } catch (Throwable t) {
-                failed(info, "draw", t);
+                failed(info, name + ", draw", t);
+                return null;
+            }
+            if (empty(bitmap)) {
+                failed(info, name, new IllegalStateException(
+                        "drawn empty (" + drawable.getClass().getSimpleName() + ")"));
                 return null;
             }
         }
         try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out) || out.size() == 0) {
+                throw new IllegalStateException("PNG not made");
+            }
             bitmap.recycle();
             return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
         } catch (Throwable t) {
-            failed(info, "png", t);
+            failed(info, name + ", png", t);
             return null;
         }
+    }
+
+    /** True when nothing at all was drawn on the bitmap. */
+    private static boolean empty(Bitmap bitmap) {
+        for (int y = 4; y < ICON_SIZE; y += 6) {
+            for (int x = 4; x < ICON_SIZE; x += 6) {
+                if ((bitmap.getPixel(x, y) >>> 24) != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     @TargetApi(26)
@@ -160,7 +213,7 @@ public final class Apps {
     }
 
     private static void failed(ResolveInfo info, String step, Throwable t) {
-        if (iconFailures++ < 5) {
+        if (iconFailures++ < 12) {
             System.out.println("INFO icon " + info.activityInfo.packageName + " (" + step + "): "
                     + Server.describe(t));
         }
