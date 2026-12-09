@@ -50,6 +50,9 @@ public final class Apps {
             System.out.println("SCREEN " + i + " " + displays[i]);
         }
         boolean icons = !(args.length > 0 && args[0].equals("--no-icons"));
+        if (icons) {
+            giveApplication();
+        }
         try {
             PackageManager pm = FakeContext.get().getPackageManager();
             Intent intent = new Intent(Intent.ACTION_MAIN);
@@ -83,6 +86,33 @@ public final class Apps {
         System.out.println("END");
         System.out.flush();
         System.exit(0);
+    }
+
+    /**
+     * Android draws adaptive icons (and its default icon) with the resources of
+     * "the current application". A program started with app_process has none,
+     * so every such icon failed with a NullPointerException. This gives the
+     * process an Application built on the shell context (as scrcpy does).
+     */
+    private static void giveApplication() {
+        try {
+            android.app.Application app = new android.app.Application();
+            java.lang.reflect.Method attach = android.content.ContextWrapper.class
+                    .getDeclaredMethod("attachBaseContext", android.content.Context.class);
+            attach.setAccessible(true);
+            attach.invoke(app, FakeContext.get());
+            Class<?> threadClass = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Field current = threadClass.getDeclaredField("sCurrentActivityThread");
+            current.setAccessible(true);
+            Object thread = current.get(null);
+            if (thread != null) {
+                java.lang.reflect.Field initial = threadClass.getDeclaredField("mInitialApplication");
+                initial.setAccessible(true);
+                initial.set(thread, app);
+            }
+        } catch (Throwable t) {
+            System.out.println("INFO no application for the icons: " + Server.describe(t));
+        }
     }
 
     @SuppressWarnings("deprecation")
