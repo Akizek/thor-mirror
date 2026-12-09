@@ -3,12 +3,19 @@
 #   with the ready-to-use zip.
 # - "Run workflow" in the Actions tab: builds the zip as a download
 #   (Actions > the run > Artifacts), without publishing anything.
+# - "Run workflow" with a release tag (such as v0.10.0): builds, creates
+#   that tag on the commit that was built and publishes the Release.
 name: Build Windows exe
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Publish a Release with this new tag (e.g. v0.10.0). Leave empty for a test build."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -156,7 +163,7 @@ jobs:
         shell: pwsh
         run: |
           # a branch name such as "claude/x" has a slash: not allowed in a file name
-          $ref = "${{ github.ref_name }}" -replace '[\\/]', '-'
+          $ref = "${{ inputs.release_tag || github.ref_name }}" -replace '[\\/]', '-'
           $name = "ThorMirror-$ref-windows"
           $out = "package/ThorMirror"
           New-Item -ItemType Directory -Force $out | Out-Null
@@ -244,10 +251,29 @@ jobs:
           name: ThorMirror-windows-portable
           path: ${{ env.ZIP_NAME }}
 
+      - name: Check the release tag
+        if: inputs.release_tag != ''
+        shell: python
+        run: |
+          import re
+          tag = "${{ inputs.release_tag }}"
+          version = re.search(r'^VERSION = "([^"]+)"', open("thor_mirror.py", encoding="utf-8").read(), re.M).group(1)
+          if tag != "v" + version:
+              raise SystemExit(f"The tag {tag} does not match VERSION {version}: use v{version}")
+          # the Release text: this version's part of CHANGELOG.md
+          log = open("CHANGELOG.md", encoding="utf-8").read()
+          part = re.search(r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)", log, re.M | re.S)
+          notes = part.group(1).strip() if part else ""
+          open("release-notes.md", "w", encoding="utf-8").write(notes + "\n")
+
       - name: Publish the Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          body_path: ${{ inputs.release_tag != '' && 'release-notes.md' || '' }}
           files: |
             ${{ env.SETUP_NAME }}
             ${{ env.SETUP_NAME }}.sha256
