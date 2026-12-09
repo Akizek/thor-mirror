@@ -58,6 +58,8 @@ Name: "{autodesktop}\Thor Mirror"; Filename: "{app}\ThorMirror.exe"; Tasks: desk
 
 [Run]
 Filename: "{app}\ThorMirror.exe"; Description: "{cm:LaunchProgram,Thor Mirror}"; Flags: nowait postinstall skipifsilent
+; Update from inside Thor Mirror (silent setup): open the new version at the end
+Filename: "{app}\ThorMirror.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 ; adb keeps running in the background after mirroring: stop it so the
@@ -68,3 +70,26 @@ Filename: "{app}\adb.exe"; Parameters: "kill-server"; Flags: runhidden skipifdoe
 Type: files; Name: "{app}\thor_mirror.log"
 Type: files; Name: "{app}\thor_mirror.log.old"
 Type: files; Name: "{app}\device_ip.txt"
+
+[Code]
+// Before copying the files: Thor Mirror's adb keeps running in the background
+// after mirroring, and Windows refuses to replace a running adb.exe
+// ("DeleteFile failed; code 5"). Stop it first: politely, then for good
+// (only the adb.exe of this folder, not another program's adb).
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+  Adb: String;
+begin
+  Adb := ExpandConstant('{app}\adb.exe');
+  if FileExists(Adb) then
+  begin
+    Exec(Adb, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec('powershell.exe',
+      '-NoProfile -NonInteractive -Command "Get-Process adb,ThorMirror -ErrorAction SilentlyContinue | ' +
+      'Where-Object { $_.Path -like ''' + ExpandConstant('{app}') + '\*'' } | Stop-Process -Force"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Sleep(700);
+  end;
+  Result := '';
+end;

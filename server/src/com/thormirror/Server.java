@@ -29,7 +29,7 @@ import java.nio.charset.StandardCharsets;
 public final class Server {
 
     public static final String SOCKET_NAME = "thormirror";
-    public static final String VERSION = "0.9.0";
+    public static final String VERSION = "0.10.0";
 
     private static final Object LOCK = new Object();
     private static int clients = 0;

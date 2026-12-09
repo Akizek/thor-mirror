@@ -69,6 +69,60 @@ jobs:
           --version-file version_info.txt
           thor_mirror.py
 
+      # ---- Code signing (optional) -------------------------------------------
+      # Nothing is signed until a signing service is set up in the repository
+      # settings (Secrets and variables > Actions). See docs/CODE_SIGNING.md.
+      # Without it, the build works exactly as before, unsigned.
+      - name: Check which code signing is set up
+        id: signing
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+        run: |
+          $mode = "none"
+          if ($env:SIGNPATH_API_TOKEN) { $mode = "signpath" }
+          elseif ($env:AZURE_CLIENT_ID) { $mode = "azure" }
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Code signing: $mode"
+
+      - name: Sign ThorMirror.exe (Azure Artifact Signing)
+        if: steps.signing.outputs.mode == 'azure'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist\ThorMirror
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Keep the unsigned exe for SignPath
+        if: steps.signing.outputs.mode == 'signpath'
+        id: unsigned-exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-exe
+          path: dist/ThorMirror/ThorMirror.exe
+
+      - name: Sign ThorMirror.exe (SignPath)
+        if: steps.signing.outputs.mode == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: exe
+          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/ThorMirror
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -135,6 +189,49 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "SETUP_NAME=ThorMirror-Setup-v$version.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Sign the installer (Azure Artifact Signing)
+        if: steps.signing.outputs.mode == 'azure'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}\${{ env.SETUP_NAME }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Keep the unsigned installer for SignPath
+        if: steps.signing.outputs.mode == 'signpath'
+        id: unsigned-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-setup
+          path: ${{ env.SETUP_NAME }}
+
+      - name: Sign the installer (SignPath)
+        if: steps.signing.outputs.mode == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: setup
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: .
+
+      - name: Checksum of the installer (checked by the update inside Thor Mirror)
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash $env:SETUP_NAME -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:SETUP_NAME" | Out-File -Encoding ascii "$env:SETUP_NAME.sha256"
+          Write-Host "$hash  $env:SETUP_NAME"
+
       - name: Keep the installer as a download of this run
         uses: actions/upload-artifact@v4
         with:
@@ -153,5 +250,6 @@ jobs:
         with:
           files: |
             ${{ env.SETUP_NAME }}
+            ${{ env.SETUP_NAME }}.sha256
             ${{ env.ZIP_NAME }}
           generate_release_notes: true

@@ -2,6 +2,27 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-09
+
+### Added
+- **App launcher** (`F8` or *Apps* in the toolbar): the console's games and apps with their names and icons, *Games* or *All*, type to search, open one on the top or the bottom screen.
+- **Keyboard as a gamepad** (`F6`, *Keyboard* in the toolbar or *More settings*): the chosen keys press the console's gamepad buttons and move its sticks and triggers, as if from the console's own gamepad. Every key can be changed (*Gamepad keys...*); keys are kept by their place on the keyboard, so the defaults (WASD left stick, arrows D-pad, I J K L for Y X A B, Q E 1 3 for L1 R1 L2 R2...) work on QWERTY and AZERTY. The keys go into the console's own gamepad, so emulators see them like its real buttons, and A, B, X, Y press the buttons with those letters on the AYN Thor (A on the right, B at the bottom).
+- **Screenshots and videos**: `F9` saves a PNG of each shown screen at the console's own size; `F10` starts / stops an .mp4 video. The video is the console's own H.264 picture written as it comes (no new encoding: full quality, almost no CPU), each picture at the time it arrived. It goes on across the 3-minute restarts and USB <-> Wi-Fi switches. Files in `Videos\Thor Mirror` (*Captures* button in the menu). Camera and record buttons in the toolbar, a red `REC m:ss` in the corner indicator, a white flash on screenshots. **With the console's sound** (AAC), even when the sound stays on the console.
+- **Update inside the app**: with the installed version, *Update* downloads the new setup, checks its size and SHA-256 (new `.sha256` file published with each Release), runs it silently and opens the new version; settings are kept. The zip version still opens the download page.
+- **Code signing ready** in the GitHub build (off until a signing service is set up): SignPath or Azure Artifact Signing. See [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
+
+### Changed
+- **Lighter menu**: a short status pill (`Connected by USB`, `AYN Thor on Wi-Fi`...) with the full text on hover; the explanations under each choice became help bubbles shown when the mouse rests on it; sound, control, console screen and refresh rate are folded under *More settings* (one-line summary when closed, remembered); the update notice is a small pill next to the status.
+- **New icons**, drawn by the program (no image files): play, Wi-Fi, USB, screens, camera, record, folder, help, bug, settings... in the menu and the toolbar.
+- *Show the screens* no longer prints the long screen ids (they go to `thor_mirror.log`).
+- **Lighter toolbar** while mirroring: one row, with sound, control, console screen and refresh rate under a *More* list.
+- **Smooth rounded corners and circles** everywhere (they looked pixelated).
+- The app list is a side panel that can be dragged, with names on two lines and the full name on hover.
+
+### Fixed
+- Installer: "DeleteFile failed; code 5" on `adb.exe` when Thor Mirror's own adb was still running. The installer now stops it first.
+- App icons: most apps showed only a letter. The console part now gives Android what it needs to draw modern (adaptive) icons.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

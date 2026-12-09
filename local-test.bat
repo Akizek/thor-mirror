@@ -42,6 +42,11 @@ copy /y tools\pt\platform-tools\AdbWinUsbApi.dll . >nul
 if not exist adb.exe goto :setup_failed
 :have_adb
 
+rem ---------- Console part: borrowed from the installed Thor Mirror ----------
+if not exist thor-mirror-server.jar if exist "%LOCALAPPDATA%\Programs\Thor Mirror\thor-mirror-server.jar" (
+    copy /y "%LOCALAPPDATA%\Programs\Thor Mirror\thor-mirror-server.jar" . >nul
+)
+
 rem ---------- Start the app, without this black window ----------
 if not exist "%PYW%" set "PYW=%PY%"
 start "" "%PYW%" "%~dp0thor_mirror.py" %*
