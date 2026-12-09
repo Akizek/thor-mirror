@@ -150,7 +150,7 @@ Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror
 ## Limites (version 0.10)
 
 - L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (l'enregistrement suivant démarre juste avant, l'image continue) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
-- Contrôle : un doigt (pas encore de pincement), touches du clavier ; pas encore de manette.
+- Contrôle : un doigt (pas encore de pincement), touches du clavier, clavier comme manette (F6) ; une vraie manette branchée au PC n'est pas encore gérée.
 - Vidéos (`F10`) : avec les deux écrans, une vidéo par écran. Le son a besoin de la capture de lecture d'Android 13 (comme *Son : PC*).
 - La mise à jour intégrée a besoin que le dépôt GitHub soit public, et marche avec la version installée (la version zip ouvre la page de téléchargement).
 

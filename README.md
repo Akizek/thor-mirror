@@ -182,7 +182,7 @@ If a button of your console does not light up, its name is written to `thor_mirr
 ## Limits (version 0.10)
 
 - The picture comes from Android's own recorder: it restarts every 3 minutes (the next recording starts just before, so the picture goes on), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
-- Control: one finger (no pinch yet), keyboard keys; no gamepad yet.
+- Control: one finger (no pinch yet), keyboard keys, keyboard as a gamepad (F6); a real PC gamepad is not supported yet.
 - Videos (`F10`): with both screens, one video per screen. The sound needs Android 13's playback capture (as for *Sound: PC*).
 - The update inside the app needs the GitHub repository to be public, and works with the installed version (the zip version opens the download page).
 
