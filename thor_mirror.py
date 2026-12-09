@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -500,7 +500,7 @@ class Stream:
     H.264 bytes, decodes them and prepares the newest picture at the size
     the window asks for; the main thread only has to show it."""
 
-    def __init__(self, serial, bitrate, size, screen_id, name):
+    def __init__(self, serial, bitrate, size, screen_id, name, recorder=None):
         cmd = [ADB, "-s", serial, "exec-out", "screenrecord",
                "--output-format=h264", f"--bit-rate={bitrate}",
                f"--time-limit={TIME_LIMIT}"]
@@ -519,6 +519,8 @@ class Stream:
         self.first_frame_at = None  # when the first picture was decoded
         self.decoded = 0            # frames decoded, for the FPS counter
         self.broken = False
+        self.recorder = recorder    # a video being recorded (F10) gets the packets
+        self.packets = 0
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0,
                                      creationflags=NO_WINDOW)
@@ -537,9 +539,13 @@ class Stream:
                 newest = None
                 try:
                     for packet in decoder.parse(data):
-                        for frame in decoder.decode(packet):
+                        frames = decoder.decode(packet)
+                        for frame in frames:
                             newest = frame
                             self.decoded += 1
+                        self.packets += 1
+                        if self.recorder is not None:
+                            self.recorder.feed(self, packet, frames[-1] if frames else None)
                 except av.error.InvalidDataError:
                     continue
                 if newest is None:
@@ -577,6 +583,203 @@ class Stream:
             pass
 
 
+def captures_folder():
+    """Where screenshots (F9) and videos (F10) go: Videos\\Thor Mirror."""
+    videos = os.path.join(os.path.expanduser("~"), "Videos")
+    if not os.path.isdir(videos):
+        videos = HERE
+    folder = os.path.join(videos, "Thor Mirror")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+class Recorder:
+    """Writes the H.264 picture of one screen into an .mp4 file, as it comes
+    from the console: no new encoding, so it costs almost nothing and keeps
+    the full quality. Each picture gets the time it arrived, because Android
+    only sends pictures when the screen changes.
+
+    Captures restart (3-minute limit, USB <-> Wi-Fi...): the newest one takes
+    over at its very first packet, which holds a whole picture."""
+
+    AUDIO_RATE = 48000
+    AUDIO_FRAME = 1024                  # samples per AAC frame
+
+    def __init__(self, path, with_sound=False):
+        from fractions import Fraction
+        self.base = path                # without ".mp4"
+        self.with_sound = with_sound    # the console's sound comes (F10 video with sound)
+        self.audio = None
+        self.audio_fifo = None
+        self.audio_resampler = None
+        self.audio_next = None          # next audio pts, in samples
+        self.audio_time_base = Fraction(1, self.AUDIO_RATE)
+        self.time_base = Fraction(1, 1000)
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.source = None              # the Stream being recorded
+        self.waiting = []               # packets before the picture size is known
+        self.ready = False
+        self.size = None
+        self.out = None
+        self.video = None
+        self.part = 0
+        self.files = []
+        self.last_pts = -1
+        self.closed = False
+
+    def feed(self, source, packet, frame):
+        """Stream thread: one H.264 packet (and the picture decoded from it)."""
+        with self.lock:
+            if self.closed:
+                return
+            if source is not self.source:
+                if source.packets != 1:
+                    return              # joined in the middle: wait for a new capture
+                self.source, self.waiting, self.ready = source, [], False
+            arrived = time.monotonic()
+            if self.ready:
+                self._write(packet, arrived)
+                return
+            # The size of the picture is known with the first decoded picture
+            self.waiting.append((packet, arrived))
+            if frame is None:
+                del self.waiting[:-300]
+                return
+            try:
+                self._open((frame.width, frame.height))
+            except Exception as exc:
+                log(f"Recording: cannot write the video: {exc}")
+                self.closed = True
+                return
+            self.ready = True
+            for old, when in self.waiting:
+                self._write(old, when)
+            self.waiting = []
+
+    def _open(self, size):
+        if self.out is not None and size == self.size:
+            return                      # same size: the file goes on
+        self._close_file()
+        self.part += 1
+        path = self.base + (f"_{self.part}" if self.part > 1 else "") + ".mp4"
+        self.out = av.open(path, "w")
+        self.video = self.out.add_stream("h264")
+        self.video.width, self.video.height = size
+        self.video.time_base = self.time_base
+        self.audio = None
+        if self.with_sound:
+            try:
+                self.audio = self.out.add_stream("aac", rate=self.AUDIO_RATE)
+                try:
+                    self.audio.layout = "stereo"
+                except Exception:
+                    self.audio.codec_context.layout = "stereo"
+                try:
+                    self.audio.bit_rate = 192000
+                except Exception:
+                    pass
+                self.audio_fifo = av.AudioFifo()
+                self.audio_resampler = None
+                self.audio_next = None
+            except Exception as exc:
+                log(f"Recording: no sound track ({exc})")
+                self.audio = None
+        self.size = size
+        self.file_start = None          # each file starts at 0 s
+        self.last_pts = -1
+        self.files.append(path)
+        log(f"Recording to {path} ({size[0]} x {size[1]})")
+
+    def _write(self, packet, arrived):
+        if self.file_start is None:
+            self.file_start = arrived
+        pts = max(self.last_pts + 1, int((arrived - self.file_start) * 1000))
+        self.last_pts = pts
+        try:
+            packet.stream = self.video
+            packet.pts = packet.dts = pts
+            packet.time_base = self.time_base
+            self.out.mux(packet)
+        except Exception as exc:
+            log(f"Recording: {exc}")
+
+    def feed_audio(self, data):
+        """Companion thread: raw PCM of the console (48 kHz, stereo, 16-bit)."""
+        with self.lock:
+            if self.closed or not self.ready or self.audio is None or not data:
+                return
+            arrived = time.monotonic()
+            samples = len(data) // 4
+            if samples == 0:
+                return
+            data = data[:samples * 4]
+            # Where this sound belongs in the video: by its arrival time, then
+            # one piece after the other (back in step after a gap).
+            due = int((arrived - self.file_start) * self.AUDIO_RATE) - samples
+            buffered = self.audio_fifo.samples
+            if self.audio_next is None or abs(due - (self.audio_next + buffered)) \
+                    > self.AUDIO_RATE // 4:
+                self.audio_fifo = av.AudioFifo()
+                self.audio_next = max(0, due)
+            try:
+                pcm = np.frombuffer(data, dtype=np.int16).reshape(1, -1)
+                frame = av.AudioFrame.from_ndarray(pcm, format="s16", layout="stereo")
+                frame.sample_rate = self.AUDIO_RATE
+                if self.audio_resampler is None:
+                    self.audio_resampler = av.AudioResampler(
+                        format=self.audio.codec_context.format.name or "fltp",
+                        layout="stereo", rate=self.AUDIO_RATE)
+                for part in self.audio_resampler.resample(frame):
+                    self.audio_fifo.write(part)
+                self._write_audio()
+            except Exception as exc:
+                log(f"Recording sound: {exc}")
+                self.audio = None
+
+    def _write_audio(self, flush=False):
+        size = self.audio.codec_context.frame_size or self.AUDIO_FRAME
+        while self.audio_fifo.samples >= size:
+            frame = self.audio_fifo.read(size)
+            frame.pts = self.audio_next
+            frame.time_base = self.audio_time_base
+            self.audio_next += size
+            for packet in self.audio.encode(frame):
+                self.out.mux(packet)
+        if flush:
+            for packet in self.audio.encode(None):
+                self.out.mux(packet)
+
+    def _close_file(self):
+        if self.out is not None:
+            if self.audio is not None:
+                try:
+                    self._write_audio(flush=True)
+                except Exception as exc:
+                    log(f"Recording sound: {exc}")
+            try:
+                self.out.close()
+            except Exception as exc:
+                log(f"Recording: closing the file: {exc}")
+            self.out = None
+
+    def stop(self):
+        """Ends the video. Returns the files written."""
+        with self.lock:
+            self.closed = True
+            self._close_file()
+        kept = []
+        for path in self.files:
+            try:
+                if os.path.getsize(path) > 1024:
+                    kept.append(path)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+        return kept
+
+
 class View:
     """One screen on the PC side: its stream and the picture shown.
 
@@ -596,12 +799,13 @@ class View:
         self.frame = None           # newest decoded frame, for resizes
         self.source_size = None     # size of the console's picture
         self.retries = 0            # captures started again for lack of picture
+        self.recorder = None        # video being recorded (F10)
 
     def start(self, serial, bitrate, size, screen_id):
         """Starts a capture. A running one keeps going until the new one has
         its first picture, so the window never goes black meanwhile."""
         self.params = (serial, bitrate, size, screen_id)
-        new = Stream(serial, bitrate, size, screen_id, self.name)
+        new = Stream(serial, bitrate, size, screen_id, self.name, self.recorder)
         if self.next_stream:
             self.next_stream.stop()
         if self.stream and self.stream.alive:
@@ -621,6 +825,30 @@ class View:
             if stream:
                 stream.stop()
         self.stream = self.next_stream = None
+        self.stop_recording()
+
+    def start_recording(self, path, with_sound=False):
+        """Records this screen's video from now on. The capture starts again so
+        the file begins with a whole picture; the last one stays on screen."""
+        self.recorder = Recorder(path, with_sound)
+        self.again()
+
+    def stop_recording(self):
+        recorder, self.recorder = self.recorder, None
+        for stream in (self.stream, self.next_stream):
+            if stream:
+                stream.recorder = None
+        return recorder.stop() if recorder else []
+
+    def screenshot(self, path):
+        """Saves the last picture at the console's own size. True when saved."""
+        frame = self.frame
+        if frame is None:
+            return False
+        rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+        surface = pygame.image.frombuffer(rgb.tobytes(), (frame.width, frame.height), "RGB")
+        pygame.image.save(surface, path)
+        return True
 
     def has_picture(self):
         return self.surface is not None
@@ -845,7 +1073,37 @@ def parse_pad_devices(text):
         device["gamepad"] = any(name in text for name in (
             "BTN_GAMEPAD", "BTN_SOUTH", "BTN_A ", "BTN_TL", "ABS_HAT0X", "0130"))
         device["right_rx"] = "ABS_RX" in device["ranges"]
+        device["codes"] = {EVDEV_KEYS[name] for name in re.findall(r"\b(?:BTN|KEY)_\w+", text)
+                           if name in EVDEV_KEYS}
     return devices
+
+
+# Linux key codes of a gamepad (several names for the same code)
+EVDEV_KEYS = {"BTN_A": 0x130, "BTN_SOUTH": 0x130, "BTN_GAMEPAD": 0x130,
+              "BTN_B": 0x131, "BTN_EAST": 0x131, "BTN_X": 0x133, "BTN_NORTH": 0x133,
+              "BTN_Y": 0x134, "BTN_WEST": 0x134, "BTN_TL": 0x136, "BTN_TR": 0x137,
+              "BTN_TL2": 0x138, "BTN_TR2": 0x139, "BTN_SELECT": 0x13a, "BTN_START": 0x13b,
+              "BTN_MODE": 0x13c, "BTN_THUMBL": 0x13d, "BTN_THUMBR": 0x13e,
+              "BTN_DPAD_UP": 0x220, "BTN_DPAD_DOWN": 0x221, "BTN_DPAD_LEFT": 0x222,
+              "BTN_DPAD_RIGHT": 0x223}
+EVDEV_ABS = {"ABS_X": 0, "ABS_Y": 1, "ABS_Z": 2, "ABS_RX": 3, "ABS_RY": 4, "ABS_RZ": 5,
+             "ABS_GAS": 9, "ABS_BRAKE": 10, "ABS_HAT0X": 16, "ABS_HAT0Y": 17}
+# keyboard-gamepad buttons -> Linux codes. The letters are the ones printed on
+# the AYN Thor, so they send the codes of its own buttons (see PAD_KEYS):
+# A (right) = BTN_EAST, B (bottom) = BTN_SOUTH, X (top) = BTN_WEST/0x134,
+# Y (left) = BTN_NORTH/0x133.
+PAD_EVDEV_KEYS = {"a": 0x131, "b": 0x130, "x": 0x134, "y": 0x133, "l1": 0x136,
+                  "r1": 0x137, "l3": 0x13d, "r3": 0x13e, "start": 0x13b, "select": 0x13a}
+
+
+def find_gamepad(serial):
+    """The console's own gamepad: (path, info) from 'getevent -lp', or None."""
+    devices = parse_pad_devices(adb("-s", serial, "shell", "getevent -lp", timeout=10))
+    pads = [(path, info) for path, info in devices.items() if info["gamepad"]]
+    if not pads:
+        return None
+    # the one with the most buttons and sticks
+    return max(pads, key=lambda p: len(p[1]["codes"]) + len(p[1]["ranges"]))
 
 
 def signed32(text):
@@ -1259,8 +1517,12 @@ class AudioPlayer:
 class Companion:
     """The program on the device, for sound and control."""
 
-    def __init__(self, serial, sound, control, screen="on"):
+    def __init__(self, serial, sound, control, screen="on", record_audio=False):
         self.serial = serial
+        self.record_audio = record_audio  # sound wanted for a video (F10), not played
+        self.audio_listeners = []       # functions that get the raw sound (videos)
+        self.has_audio = False
+        self.audio_busy = False
         self.sound = sound              # "console", "pc" or "both"
         self.want_control = control
         self.screen = "on"              # the console's screens now: on, dark, off
@@ -1281,7 +1543,8 @@ class Companion:
 
     def start(self):
         """Blocking (run it in a background thread). Returns self."""
-        if self.sound == "console" and not self.want_control and self.want_screen == "on":
+        if self.sound == "console" and not self.want_control and self.want_screen == "on" \
+                and not self.record_audio:
             return self
         jar = os.path.join(HERE, SERVER_JAR)
         if not os.path.isfile(jar):
@@ -1299,6 +1562,8 @@ class Companion:
             return self
         if self.sound in ("pc", "both"):
             self._open_audio()
+        elif self.record_audio:
+            self._open_audio(play=False)
         if self.want_control:
             self._open_control()
         if self.want_screen != "on":
@@ -1353,9 +1618,20 @@ class Companion:
             self.sockets.append(sock)
         return sock, header
 
-    def _open_audio(self):
+    def open_record_audio(self):
+        """Blocking: the console's sound for a video, while it keeps playing
+        on the console (sound "console"). Nothing is played on the PC."""
+        if self.has_audio or self.audio_busy or not self.alive or self.port is None:
+            return
+        self.audio_busy = True
         try:
-            sock, header = self._connect(f"AUDIO {self.sound}")
+            self._open_audio(play=False)
+        finally:
+            self.audio_busy = False
+
+    def _open_audio(self, play=True):
+        try:
+            sock, header = self._connect(f"AUDIO {self.sound if play else 'both'}")
         except OSError as exc:
             self.notes.append(f"Sound: no connection ({exc})")
             return
@@ -1366,14 +1642,18 @@ class Companion:
             return
         parts = header.split()
         rate, channels = int(parts[1]), int(parts[2])
-        try:
-            self.player = AudioPlayer(rate, channels)
-        except Exception as exc:
-            self.notes.append(f"Sound: the PC cannot play it ({exc})")
-            log(f"Sound player: {exc}")
-            return
-        log(f"Sound on the {'PC and the device' if self.sound == 'both' else 'PC'} "
-            f"({parts[3] if len(parts) > 3 else ''})")
+        if play:
+            try:
+                self.player = AudioPlayer(rate, channels)
+            except Exception as exc:
+                self.notes.append(f"Sound: the PC cannot play it ({exc})")
+                log(f"Sound player: {exc}")
+                return
+            log(f"Sound on the {'PC and the device' if self.sound == 'both' else 'PC'} "
+                f"({parts[3] if len(parts) > 3 else ''})")
+        else:
+            log(f"Sound for the video ({parts[3] if len(parts) > 3 else ''})")
+        self.has_audio = True
 
         def receive():
             try:
@@ -1381,9 +1661,13 @@ class Companion:
                     data = sock.recv(16384)
                     if not data:
                         break
-                    self.player.feed(data)
+                    if self.player:
+                        self.player.feed(data)
+                    for listener in list(self.audio_listeners):
+                        listener(data)
             except OSError:
                 pass
+            self.has_audio = False
         threading.Thread(target=receive, daemon=True).start()
 
     def _open_control(self):
@@ -1495,6 +1779,29 @@ class Companion:
     def key(self, action, screen, keycode, meta=0):
         self._send(bytes([2, action, screen]) + keycode.to_bytes(4, "big", signed=True)
                    + meta.to_bytes(4, "big", signed=True))
+
+    def pad_key(self, action, screen, keycode):
+        """A gamepad button (KEYCODE_BUTTON_A...), as from the console's gamepad."""
+        self._send(bytes([4, action, screen]) + keycode.to_bytes(4, "big", signed=True))
+
+    def evdev_open(self, path):
+        data = path.encode("utf-8")
+        self._send(bytes([6]) + len(data).to_bytes(2, "big") + data)
+
+    def evdev(self, events):
+        """[(type, code, value)] written into the console's gamepad device."""
+        data = bytes([7, len(events)])
+        for kind, code, value in events:
+            data += kind.to_bytes(2, "big") + code.to_bytes(2, "big") \
+                + int(value).to_bytes(4, "big", signed=True)
+        self._send(data)
+
+    def pad_axes(self, screen, values):
+        """Sticks and triggers: (lx, ly, rx, ry, lt, rt), each from -1 to 1."""
+        data = bytes([5, screen])
+        for value in values:
+            data += int(max(-1.0, min(1.0, value)) * 32767).to_bytes(2, "big", signed=True)
+        self._send(data)
 
     def paste(self, screen, text):
         """Puts text in the console's clipboard and pastes it there."""
@@ -1727,6 +2034,88 @@ FR = {
     "the AYN button (bottom middle)": "le bouton AYN (en bas au milieu)",
     "SELECT (small button, top left)": "SELECT (petit bouton, en haut à gauche)",
     "START (small button, top right)": "START (petit bouton, en haut à droite)",
+    # 0.10: lighter menu, captures, updates
+    "Connected by USB": "Branchée en USB",
+    "{name} on Wi-Fi": "{name} en Wi-Fi",
+    "Wi-Fi ({ip})": "Wi-Fi ({ip})",
+    "No console found": "Aucune console trouvée",
+    "Enter / Space": "Entrée / Espace",
+    "Pair the console over Wi-Fi with a 6-digit code (once).":
+        "Associer la console en Wi-Fi avec un code à 6 chiffres (une seule fois).",
+    "Screens": "Écrans",
+    "Captures": "Captures",
+    "Folder": "Dossier",
+    "Show the console's screens and their sizes": "Voir les écrans de la console et leur taille",
+    "Screenshots (F9) and videos (F10)": "Captures d'écran (F9) et vidéos (F10)",
+    "The program's folder: settings and thor_mirror.log":
+        "Le dossier du programme : réglages et thor_mirror.log",
+    "Shortcuts and tips (H)": "Raccourcis et astuces (H)",
+    "Opens GitHub. Attach thor_mirror.log": "Ouvre GitHub. Joins thor_mirror.log",
+    "More settings": "Plus de réglages",
+    "Downloading {v}... {p}%": "Téléchargement de la {v}... {p} %",
+    "Update failed": "La mise à jour a échoué",
+    "Installing {v}...": "Installation de la {v}...",
+    "Version {v}": "Version {v}",
+    "Update": "Mettre à jour",
+    "Screenshot saved in Videos\\Thor Mirror": "Capture enregistrée dans Vidéos\\Thor Mirror",
+    "{n} screenshots saved in Videos\\Thor Mirror":
+        "{n} captures enregistrées dans Vidéos\\Thor Mirror",
+    "No picture yet": "Pas encore d'image",
+    "Video saved in Videos\\Thor Mirror ({t})": "Vidéo enregistrée dans Vidéos\\Thor Mirror ({t})",
+    "Nothing was recorded": "Rien n'a été enregistré",
+    "Recording (F10 to stop).": "Enregistrement (F10 pour arrêter).",
+    "Recording, one video per screen (F10 to stop).":
+        "Enregistrement, une vidéo par écran (F10 pour arrêter).",
+    "Screenshot (F9)": "Capture d'écran (F9)",
+    "Stop the video (F10)": "Arrêter la vidéo (F10)",
+    "Record a video (F10)": "Enregistrer une vidéo (F10)",
+    # keyboard as a gamepad, app launcher
+    "Keyboard: gamepad (F6 to type again)": "Clavier : manette (F6 pour retaper du texte)",
+    "Keyboard: typing": "Clavier : texte",
+    "Keyboard: gamepad": "Clavier : manette",
+    "Keyboard": "Clavier",
+    "Gamepad": "Manette",
+    "Typing": "Texte",
+    "Gamepad keys": "Touches de la manette",
+    "Gamepad keys...": "Touches de la manette...",
+    "Click a button, then press the key you want. Esc: cancel.":
+        "Clique sur un bouton, puis appuie sur la touche voulue. Échap : annuler.",
+    "Press a key...": "Appuie sur une touche...",
+    "Done": "Terminé",
+    "Reset": "Par défaut",
+    "Set them all": "Tout régler à la suite",
+    "D-pad up": "Croix haut", "D-pad down": "Croix bas", "D-pad left": "Croix gauche",
+    "D-pad right": "Croix droite",
+    "Left stick up": "Stick gauche haut", "Left stick down": "Stick gauche bas",
+    "Left stick left": "Stick gauche gauche", "Left stick right": "Stick gauche droite",
+    "Right stick up": "Stick droit haut", "Right stick down": "Stick droit bas",
+    "Right stick left": "Stick droit gauche", "Right stick right": "Stick droit droite",
+    "Play with the keyboard as a gamepad (F6)": "Jouer avec le clavier comme une manette (F6)",
+    "Open a game or an app of the console (F8)": "Ouvrir un jeu ou une appli de la console (F8)",
+    "The keyboard types on the console (with control on).":
+        "Le clavier écrit sur la console (avec le contrôle activé).",
+    "Keys press the console's gamepad buttons (F6). Turns control on.":
+        "Les touches appuient sur les boutons de la manette de la console (F6). Active le contrôle.",
+    "Choose which key presses which button": "Choisir quelle touche appuie sur quel bouton",
+    "Start mirroring first": "Démarre d'abord le miroir",
+    "Opening {name}...": "Ouverture de {name}...",
+    "Could not open {name}": "Impossible d'ouvrir {name}",
+    "Apps": "Applis",
+    "Drag to move the panel": "Glisse pour déplacer le panneau",
+    "Open on:": "Ouvrir sur :",
+    "More": "Plus",
+    "Gamepad: waiting for the control of the console...":
+        "Manette : en attente du contrôle de la console...",
+    "Refresh rate, sound, control, console screen...":
+        "Fréquence, son, contrôle, écran de la console...",
+    "Type to search": "Tape pour chercher",
+    "Games": "Jeux",
+    "All": "Tout",
+    "Top screen": "Écran du haut",
+    "Reading the console's apps": "Lecture des applis de la console",
+    "No game found: try All.": "Aucun jeu trouvé : essaie Tout.",
+    "Nothing found.": "Rien trouvé.",
+    "No app found.": "Aucune appli trouvée.",
 }
 
 # Help panel, one list per language
@@ -1746,6 +2135,10 @@ HELP = {
         "O                 console screen: on / dark / off  (control off)",
         "F                 corner info: link, quality, pictures per second",
         "T                 Thor view: set up the small buttons  (control off)",
+        "F9                screenshot   (Videos\\Thor Mirror)",
+        "F10               start / stop a video recording (with sound)",
+        "F8                apps of the console: open a game",
+        "F6                keyboard as a gamepad (keys: menu > More settings)",
         "F11 or double click    full screen",
         "Esc               back to the menu",
         "",
@@ -1769,6 +2162,10 @@ HELP = {
         "O                 écran de la console : allumé / sombre / éteint",
         "F                 infos dans le coin : liaison, qualité, images/s",
         "T                 vue Thor : régler les petits boutons",
+        "F9                capture d'écran   (Vidéos\\Thor Mirror)",
+        "F10               démarrer / arrêter une vidéo (avec le son)",
+        "F8                applis de la console : ouvrir un jeu",
+        "F6                clavier comme manette (touches : menu > Plus de réglages)",
         "F11 ou double-clic    plein écran",
         "Échap             retour au menu",
         "",
@@ -1813,8 +2210,9 @@ def version_tuple(text):
 
 
 def latest_version():
-    """(version, page) of the newest Release on GitHub, or None (no network,
-    no Release yet...). Runs in a background thread at start."""
+    """(version, page, setup download, SHA-256 download) of the newest
+    Release on GitHub, or None (no network, no Release yet, private
+    repository...). Runs in a background thread at start."""
     import urllib.request
     try:
         request = urllib.request.Request(
@@ -1825,10 +2223,94 @@ def latest_version():
             data = json.load(answer)
         tag = str(data.get("tag_name", ""))
         if tag and version_tuple(tag) > version_tuple(VERSION):
-            return tag.lstrip("v"), data.get("html_url") or RELEASES_URL
+            setup = checksum = None
+            for asset in data.get("assets") or []:
+                name = str(asset.get("name", ""))
+                url = asset.get("browser_download_url")
+                if name.startswith("ThorMirror-Setup") and name.endswith(".exe"):
+                    setup = (name, url, int(asset.get("size") or 0))
+                elif name.startswith("ThorMirror-Setup") and name.endswith(".sha256"):
+                    checksum = url
+            version = ".".join(str(n) for n in version_tuple(tag))
+            return version, data.get("html_url") or RELEASES_URL, setup, checksum
     except Exception as exc:
         log(f"Update check: {exc}")
     return None
+
+
+def installed_copy():
+    """True when this program was installed with ThorMirror-Setup (it can
+    then update itself with the next setup)."""
+    return FROZEN and os.name == "nt" and os.path.isfile(os.path.join(HERE, "unins000.exe"))
+
+
+class Updater:
+    """Downloads the setup of the new version in the background, checks it
+    (size, SHA-256 when the Release has it), then runs it without questions.
+    The setup closes Thor Mirror, installs over it (settings are kept) and
+    opens the new version."""
+
+    def __init__(self, setup, checksum):
+        self.name, self.url, self.size = setup
+        self.checksum_url = checksum
+        self.state = "downloading"      # downloading, ready, installing, failed
+        self.progress = 0.0
+        self.error = ""
+        self.path = None
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        import hashlib
+        import tempfile
+        import urllib.request
+        headers = {"User-Agent": f"ThorMirror/{VERSION}"}
+        try:
+            folder = os.path.join(tempfile.gettempdir(), "ThorMirror-update")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, os.path.basename(self.name))
+            digest = hashlib.sha256()
+            done = 0
+            with urllib.request.urlopen(urllib.request.Request(self.url, headers=headers),
+                                        timeout=20) as answer, open(path, "wb") as out:
+                total = int(answer.headers.get("Content-Length") or self.size or 0)
+                while True:
+                    chunk = answer.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    if total:
+                        self.progress = min(1.0, done / total)
+            if self.size and done != self.size:
+                raise ValueError(f"incomplete download ({done} of {self.size} bytes)")
+            if self.checksum_url:
+                with urllib.request.urlopen(urllib.request.Request(
+                        self.checksum_url, headers=headers), timeout=10) as answer:
+                    expected = answer.read().decode("ascii", "replace").split()[0].lower()
+                if expected != digest.hexdigest():
+                    raise ValueError("the download is damaged (SHA-256 does not match)")
+            self.progress = 1.0
+            self.path = path
+            self.state = "ready"
+            log(f"Update downloaded: {path}")
+        except Exception as exc:
+            log(f"Update download failed: {exc}")
+            self.error = str(exc)
+            self.state = "failed"
+
+    def install(self):
+        """Starts the setup, silent, and returns True: the program must quit."""
+        try:
+            subprocess.Popen([self.path, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                              "/CLOSEAPPLICATIONS"], close_fds=True)
+            self.state = "installing"
+            return True
+        except OSError as exc:
+            log(f"Cannot start the setup: {exc}")
+            self.error = str(exc)
+            self.state = "failed"
+            return False
 
 
 # ------------------------------------------------------------------ ui ---
@@ -1930,15 +2412,394 @@ def gradient_rect(surface, rect, top, bottom, radius):
         pygame.draw.line(layer, mix(top, bottom, row / max(1, rect.h - 1)), (0, row),
                          (rect.w, row))
     mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-    pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
+    round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
     layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
     surface.blit(layer, rect.topleft)
 
 
+# ------------------------------------------------- keyboard as a gamepad ---
+#
+# With "Keyboard: Gamepad", the chosen keys of the PC press the buttons of a
+# gamepad on the console (sent as if from the console's own gamepad), and
+# move its sticks. Keys are kept by their place on the keyboard (scancode),
+# so the default WASD sits under the left hand on QWERTY and AZERTY alike.
+
+# (name, label, Android keycode or None for a stick direction, default scancode)
+PAD_ACTIONS = [
+    ("up", "D-pad up", 19, 82), ("down", "D-pad down", 20, 81),
+    ("left", "D-pad left", 21, 80), ("right", "D-pad right", 22, 79),
+    # A, B, X, Y as printed on the AYN Thor (A right, B bottom, X top, Y left):
+    # each one sends what the console's own button with that letter sends.
+    ("a", "A", 97, 14), ("b", "B", 96, 15), ("x", "X", 100, 13), ("y", "Y", 99, 12),
+    ("l1", "L1", 102, 20), ("r1", "R1", 103, 8), ("l2", "L2", 104, 30), ("r2", "R2", 105, 32),
+    ("l3", "L3", 106, 6), ("r3", "R3", 107, 16),
+    ("start", "Start", 108, 40), ("select", "Select", 109, 43),
+    ("ls_up", "Left stick up", None, 26), ("ls_down", "Left stick down", None, 22),
+    ("ls_left", "Left stick left", None, 4), ("ls_right", "Left stick right", None, 7),
+    ("rs_up", "Right stick up", None, 96), ("rs_down", "Right stick down", None, 90),
+    ("rs_left", "Right stick left", None, 92), ("rs_right", "Right stick right", None, 94),
+]
+PAD_ANDROID_KEYS = {name: code for name, _, code, _ in PAD_ACTIONS}
+PAD_DEFAULTS = {name: scan for name, _, _, scan in PAD_ACTIONS}
+PAD_LABELS = {name: label for name, label, _, _ in PAD_ACTIONS}
+
+# Names of keys by scancode (USB HID numbers), as on a QWERTY keyboard
+SCAN_NAMES = {**{4 + i: chr(65 + i) for i in range(26)},
+              **{30 + i: str((i + 1) % 10) for i in range(10)},
+              40: "Enter", 41: "Esc", 42: "Backspace", 43: "Tab", 44: "Space",
+              45: "-", 46: "=", 47: "[", 48: "]", 49: "\\", 51: ";", 52: "'", 53: "`",
+              54: ",", 55: ".", 56: "/", 57: "Caps Lock",
+              79: "Right", 80: "Left", 81: "Down", 82: "Up",
+              89: "Num 1", 90: "Num 2", 91: "Num 3", 92: "Num 4", 93: "Num 5",
+              94: "Num 6", 95: "Num 7", 96: "Num 8", 97: "Num 9", 98: "Num 0",
+              224: "Left Ctrl", 225: "Left Shift", 226: "Left Alt", 228: "Right Ctrl",
+              229: "Right Shift", 230: "Right Alt"}
+# USB HID scancode -> PC/AT scancode, to ask Windows the name of the key in the
+# PC's own keyboard layout (letters and digits move between QWERTY and AZERTY)
+_AT_CODES = dict(zip(range(4, 30), (0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17,
+                                    0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
+                                    0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C)))
+_AT_CODES.update({30 + i: 0x02 + i for i in range(10)})
+
+
+def scan_name(scancode, learned=None):
+    """Name of the key at this place of the keyboard, in the PC's layout."""
+    if learned and str(scancode) in learned:
+        return learned[str(scancode)]
+    if os.name == "nt" and scancode in _AT_CODES:
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32)
+            if ctypes.windll.user32.GetKeyNameTextW(_AT_CODES[scancode] << 16, buf, 32):
+                return buf.value.upper()
+        except Exception:
+            pass
+    return SCAN_NAMES.get(scancode, f"#{scancode}")
+
+
+def read_apps(serial):
+    """The device's games and apps with their names and icons, read by the
+    console part (thor-mirror-server.jar). Returns ([app], [display ids])."""
+    import base64
+    import io
+    jar = os.path.join(HERE, SERVER_JAR)
+    if not os.path.isfile(jar):
+        raise RuntimeError("thor-mirror-server.jar is missing")
+    adb("-s", serial, "push", jar, SERVER_REMOTE, timeout=30)
+    out = adb("-s", serial, "shell",
+              f"CLASSPATH={SERVER_REMOTE} app_process / com.thormirror.Apps", timeout=120)
+    apps, icons, screens = [], {}, []
+    for line in out.splitlines():
+        parts = line.rstrip("\r").split("\t")
+        if parts[0].startswith("SCREEN "):
+            fields = parts[0].split()
+            if len(fields) == 3 and fields[2].lstrip("-").isdigit():
+                screens.append(int(fields[2]))
+        elif parts[0] == "APP" and len(parts) >= 4:
+            apps.append({"label": parts[1] or parts[2].split("/")[0], "component": parts[2],
+                         "kind": parts[3]})
+        elif parts[0] == "ICON" and len(parts) >= 3:
+            icons[parts[1]] = parts[2]
+        elif parts[0].startswith(("ERR", "INFO")):
+            log(f"App list on the device: {line.strip()}")
+    bad = 0
+    for app in apps:
+        data = icons.get(app["component"])
+        if data:
+            try:
+                app["icon"] = pygame.image.load(io.BytesIO(base64.b64decode(data)), "icon.png")
+            except Exception as e:
+                bad += 1
+                if bad <= 3:
+                    log(f"App icon of {app['component']} not readable ({len(data)} chars): {e}")
+    log(f"App icons: {len(icons)} received, {sum('icon' in a for a in apps)} shown")
+    # the same app can have two entries: keep one
+    seen, unique = set(), []
+    for app in apps:
+        if app["component"] not in seen:
+            seen.add(app["component"])
+            unique.append(app)
+    log(f"Apps on the device: {len(unique)} ({sum(a['kind'] == 'game' for a in unique)} games)")
+    return unique, screens or [0]
+
+
+# ------------------------------------------------------ smooth shapes ---
+#
+# pygame draws rounded corners and circles with hard, stair-step edges.
+# These draw the same shapes with soft (anti-aliased) edges: the straight
+# parts are plain rectangles, the round parts come from small pictures
+# drawn four times bigger and scaled down, kept in a cache.
+
+_SHAPES = {}
+SMOOTH = 4
+
+
+def _cached(key, make):
+    shape = _SHAPES.get(key)
+    if shape is None:
+        if len(_SHAPES) > 600:
+            _SHAPES.clear()
+        shape = _SHAPES[key] = make()
+    return shape
+
+
+def _disc(radius, rgba, width=0):
+    """A smooth circle (or ring) of this radius, on a (2r x 2r) surface."""
+    def make():
+        size = 2 * radius
+        big = pygame.Surface((size * SMOOTH, size * SMOOTH), pygame.SRCALPHA)
+        center = (size * SMOOTH / 2, size * SMOOTH / 2)
+        pygame.draw.circle(big, (*rgba[:3], 255), center, radius * SMOOTH)
+        if width and width < radius:
+            pygame.draw.circle(big, (0, 0, 0, 0), center, (radius - width) * SMOOTH)
+        disc = pygame.transform.smoothscale(big, (size, size))
+        if rgba[3] < 255:
+            disc.fill((255, 255, 255, rgba[3]), special_flags=pygame.BLEND_RGBA_MULT)
+        return disc
+    return _cached(("disc", radius, rgba, width), make)
+
+
+def _rgba(color):
+    color = tuple(int(c) for c in color)
+    if len(color) == 3:
+        return (*color, 255)
+    # nearby see-through levels share one cached picture (fades animate them)
+    return (*color[:3], 255 if color[3] >= 253 else color[3] & ~3)
+
+
+def aa_circle(surface, color, center, radius, width=0):
+    """pygame.draw.circle with soft edges."""
+    radius = int(round(radius))
+    if radius < 1:
+        return
+    rgba = _rgba(color)
+    disc = _disc(radius, rgba, int(width))
+    surface.blit(disc, (int(round(center[0])) - radius, int(round(center[1])) - radius))
+
+
+def round_rect(surface, color, rect, width=0, border_radius=0):
+    """pygame.draw.rect(..., border_radius=r) with soft round corners."""
+    rect = pygame.Rect(rect)
+    if rect.w <= 0 or rect.h <= 0:
+        return rect
+    r = int(min(border_radius, rect.w // 2, rect.h // 2))
+    if r < 2:
+        return pygame.draw.rect(surface, color, rect, width, border_radius=max(0, r))
+    rgba = _rgba(color)
+    width = int(width)
+    x, y, w, h = rect
+    disc = _disc(r, rgba, width)
+    corners = ((0, 0, x, y), (r, 0, x + w - r, y), (0, r, x, y + h - r),
+               (r, r, x + w - r, y + h - r))
+    for sx, sy, dx, dy in corners:
+        surface.blit(disc, (dx, dy), (sx, sy, r, r))
+    if width <= 0 or width >= r:
+        if w > 2 * r:
+            pygame.draw.rect(surface, rgba, (x + r, y, w - 2 * r, r))
+            pygame.draw.rect(surface, rgba, (x + r, y + h - r, w - 2 * r, r))
+        if h > 2 * r:
+            pygame.draw.rect(surface, rgba, (x, y + r, w, h - 2 * r))
+    else:
+        if w > 2 * r:
+            pygame.draw.rect(surface, rgba, (x + r, y, w - 2 * r, width))
+            pygame.draw.rect(surface, rgba, (x + r, y + h - width, w - 2 * r, width))
+        if h > 2 * r:
+            pygame.draw.rect(surface, rgba, (x, y + r, width, h - 2 * r))
+            pygame.draw.rect(surface, rgba, (x + w - width, y + r, width, h - 2 * r))
+    return rect
+
+
+# ---------------------------------------------------------------- icons ---
+#
+# Small line icons (Wi-Fi, USB, play, camera...), drawn by the program
+# itself: no picture files, nothing under copyright. Each one is drawn four
+# times bigger on a 24 x 24 grid, then scaled down smoothly, which gives
+# clean, anti-aliased edges. Kept in a cache by name, size and colour.
+
+ICON_CACHE = {}
+
+
+def _icon_paint(name, s, color):
+    """Draws one icon on a transparent surface of s x s pixels (s = 4 x size)."""
+    surf = pygame.Surface((s, s), pygame.SRCALPHA)
+    k = s / 24.0
+    w = max(2, int(round(2.0 * k)))           # stroke width
+    c = (*color, 255)
+
+    def p(x, y):
+        return (x * k, y * k)
+
+    def dot(x, y, r=None):
+        pygame.draw.circle(surf, c, p(x, y), (r * k) if r else w / 2)
+
+    def line(*points, closed=False):
+        pts = [p(x, y) for x, y in points]
+        if closed:
+            pts.append(pts[0])
+        for a, b in zip(pts, pts[1:]):
+            pygame.draw.line(surf, c, a, b, w)
+        for a in pts:                          # round ends and joins
+            pygame.draw.circle(surf, c, a, w / 2)
+
+    def arc(cx, cy, r, start, end, steps=24):
+        import math
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start + (end - start) * i / steps)
+            pts.append((cx + r * math.cos(a), cy - r * math.sin(a)))
+        line(*pts)
+
+    def ring(cx, cy, r):
+        pygame.draw.circle(surf, c, p(cx, cy), r * k, w)
+
+    def rrect(x, y, rw, rh, radius, fill=False):
+        rect = pygame.Rect(int(x * k), int(y * k), int(rw * k), int(rh * k))
+        pygame.draw.rect(surf, c, rect, 0 if fill else w, border_radius=int(radius * k))
+
+    def erase_circle(cx, cy, r):
+        pygame.draw.circle(surf, (0, 0, 0, 0), p(cx, cy), r * k)
+
+    if name == "play":
+        pts = [p(7, 4.5), p(7, 19.5), p(19.5, 12)]
+        pygame.draw.polygon(surf, c, pts)
+        line((7, 4.5), (7, 19.5), (19.5, 12), closed=True)
+    elif name == "wifi":
+        arc(12, 19.5, 5, 45, 135)
+        arc(12, 19.5, 10, 45, 135)
+        arc(12, 19.5, 15, 47, 133)
+        dot(12, 19.5, 1.6)
+    elif name == "usb":
+        line((12, 4), (12, 18))
+        pygame.draw.polygon(surf, c, [p(12, 1.5), p(9.3, 5.5), p(14.7, 5.5)])
+        dot(12, 19.6, 2.3)
+        line((12, 15), (6.5, 11.5), (6.5, 8.5))
+        rrect(5, 6, 3, 3, 0.5, fill=True)
+        line((12, 12.5), (17.5, 9.5), (17.5, 7.5))
+        dot(17.5, 6.5, 1.7)
+    elif name == "screens":                     # two screens, one over the other
+        rrect(3, 2.5, 18, 10, 2)
+        rrect(5, 14.5, 14, 7.5, 2)
+    elif name == "folder":
+        line((3, 7), (3, 18.5), (21, 18.5), (21, 8.5), (12, 8.5), (10, 5.5), (3, 5.5),
+             closed=True)
+    elif name == "help":
+        ring(12, 12, 9.5)
+        arc(12, 9.5, 2.8, 160, -50, 16)
+        line((13.8, 11.6), (12, 13), (12, 14))
+        dot(12, 17.2, 1.2)
+    elif name == "bug":
+        rrect(8, 8, 8, 12, 4)
+        line((12, 11), (12, 20))
+        line((9, 5.5), (10.5, 8))
+        line((15, 5.5), (13.5, 8))
+        line((3.5, 13), (8, 13))
+        line((16, 13), (20.5, 13))
+        line((4.5, 8), (8, 10))
+        line((19.5, 8), (16, 10))
+        line((4.5, 19), (8, 17))
+        line((19.5, 19), (16, 17))
+    elif name == "camera":
+        line((3, 8), (7.5, 8), (9.5, 5), (14.5, 5), (16.5, 8), (21, 8), (21, 19), (3, 19),
+             closed=True)
+        ring(12, 13, 3.6)
+    elif name == "record":
+        dot(12, 12, 7)
+    elif name == "stop":
+        rrect(6, 6, 12, 12, 2.5, fill=True)
+    elif name == "download":
+        line((12, 3.5), (12, 15))
+        line((7, 10.5), (12, 15.5), (17, 10.5))
+        line((4, 15.5), (4, 20), (20, 20), (20, 15.5))
+    elif name == "sliders":
+        line((4, 7), (20, 7))
+        line((4, 12), (20, 12))
+        line((4, 17), (20, 17))
+        dot(9, 7, 2.6)
+        dot(15, 12, 2.6)
+        dot(7.5, 17, 2.6)
+    elif name == "chevron":
+        line((6, 9.5), (12, 15.5), (18, 9.5))
+    elif name == "sound":
+        pygame.draw.polygon(surf, c, [p(3, 9), p(7, 9), p(12, 4.5), p(12, 19.5), p(7, 15),
+                                      p(3, 15)])
+        arc(13, 12, 3.5, -50, 50, 12)
+        arc(13, 12, 7.5, -50, 50, 16)
+    elif name == "pointer":
+        pts = [(5, 3), (5, 19), (9.5, 15), (12.5, 21), (15, 20), (12, 14), (18, 14)]
+        line(*pts, closed=True)
+    elif name == "moon":
+        dot(11.5, 12.5, 8.5)
+        erase_circle(16, 8.5, 7)
+    elif name == "pulse":
+        line((2.5, 12), (7, 12), (9.5, 5.5), (14, 18.5), (16.5, 12), (21.5, 12))
+    elif name == "search":
+        ring(10.5, 10.5, 6.5)
+        line((15.5, 15.5), (20.5, 20.5))
+    elif name == "alert":
+        line((12, 3.5), (21.5, 20), (2.5, 20), closed=True)
+        line((12, 9.5), (12, 14))
+        dot(12, 17, 1.2)
+    elif name == "update":
+        arc(12, 12, 8, 70, 330, 28)
+        pygame.draw.polygon(surf, c, [p(16.2, 2.8), p(16.8, 9.5), p(10.8, 6.8)])
+    elif name == "check":
+        line((5, 12.5), (10, 17.5), (19.5, 7))
+    elif name == "fullscreen":
+        line((3.5, 9), (3.5, 3.5), (9, 3.5))
+        line((15, 3.5), (20.5, 3.5), (20.5, 9))
+        line((20.5, 15), (20.5, 20.5), (15, 20.5))
+        line((9, 20.5), (3.5, 20.5), (3.5, 15))
+    elif name == "menu":
+        line((4, 7), (20, 7))
+        line((4, 12), (20, 12))
+        line((4, 17), (20, 17))
+    elif name == "gamepad":
+        line((7, 7.5), (17, 7.5), (21, 15.5), (19.5, 19), (16, 18), (14, 15), (10, 15),
+             (8, 18), (4.5, 19), (3, 15.5), closed=True)
+        line((7.5, 10), (7.5, 13))
+        line((6, 11.5), (9, 11.5))
+        dot(15.5, 10.5, 1.2)
+        dot(17.5, 12.5, 1.2)
+    elif name == "grid":
+        for gx in (4, 13.5):
+            for gy in (4, 13.5):
+                rrect(gx, gy, 6.5, 6.5, 1.8)
+    elif name == "close":
+        line((6, 6), (18, 18))
+        line((18, 6), (6, 18))
+    elif name == "info":
+        ring(12, 12, 9.5)
+        line((12, 11), (12, 17))
+        dot(12, 7.6, 1.3)
+    return surf
+
+
+def icon(name, size, color=(255, 255, 255)):
+    """The icon as a surface of size x size pixels."""
+    size = max(8, int(size))
+    key = (name, size, tuple(color))
+    surf = ICON_CACHE.get(key)
+    if surf is None:
+        big = _icon_paint(name, size * 4, tuple(color))
+        surf = pygame.transform.smoothscale(big, (size, size))
+        ICON_CACHE[key] = surf
+    return surf
+
+
+def blit_icon(surface, name, center, size, color=(255, 255, 255), alpha=255):
+    surf = icon(name, size, color)
+    if alpha < 255:
+        surf = surf.copy()
+        surf.set_alpha(alpha)
+    surface.blit(surf, surf.get_rect(center=(int(center[0]), int(center[1]))))
+
+
 class Button:
     def __init__(self, rect, text, action, selected=False, kind="normal", enabled=True,
-                 dot=None, key=None):
+                 dot=None, key=None, icon=None, tip=None):
         self.dot = dot              # a small colour-code dot before the text
+        self.icon = icon            # name of a line icon before the text
+        self.tip = tip              # help text shown when the mouse rests on it
         self.menu = None            # opens this list (toolbar): drawn with an arrow
         self.rect = pygame.Rect(rect)
         self.text = text
@@ -1967,12 +2828,12 @@ class Button:
         radius = min(18, rect.h // 2)
         # glow under the button, stronger on hover
         glow = pygame.Surface((rect.w + 12, rect.h + 12), pygame.SRCALPHA)
-        pygame.draw.rect(glow, (*glow_color, int(10 + 45 * h)), glow.get_rect(),
+        round_rect(glow, (*glow_color, int(10 + 45 * h)), glow.get_rect(),
                          border_radius=radius + 6)
         surface.blit(glow, (rect.x - 6, rect.y - 3))
         gradient_rect(surface, rect, top, bottom, radius)
         # light line along the top edge
-        pygame.draw.rect(surface, mix(top, (255, 255, 255), 0.45),
+        round_rect(surface, mix(top, (255, 255, 255), 0.45),
                          (rect.x + radius, rect.y + 1, rect.w - 2 * radius, 2), border_radius=1)
         # a shine that sweeps across every few seconds
         now = time.monotonic()
@@ -1993,16 +2854,10 @@ class Button:
         total = label.get_width() + icon * 2.2
         left = rect.centerx - total / 2
         cy = rect.centery
-        if self.kind == "hero":                     # play triangle
-            points = [(left, cy - icon * 0.75), (left, cy + icon * 0.75), (left + icon * 1.3, cy)]
-            pygame.draw.polygon(surface, (255, 255, 255), points)
-        else:                                       # Wi-Fi arcs
-            cx = left + icon * 0.7
-            for i, r in enumerate((icon * 0.45, icon * 0.9, icon * 1.35)):
-                arc = pygame.Rect(0, 0, int(r * 2), int(r * 2))
-                arc.center = (int(cx), int(cy + icon * 0.6))
-                pygame.draw.arc(surface, (255, 255, 255), arc, 0.9, 2.25, 3)
-            pygame.draw.circle(surface, (255, 255, 255), (int(cx), int(cy + icon * 0.5)), 3)
+        name = self.icon or ("play" if self.kind == "hero" else "wifi")
+        size = int(icon * (2.0 if self.kind == "hero" else 1.7))
+        blit_icon(surface, name, (left + icon * 0.8 + 1, cy + 2), size, (0, 0, 0), 60)
+        blit_icon(surface, name, (left + icon * 0.8, cy), size)
         shadow = font.render(self.text, True, (0, 0, 0))
         shadow.set_alpha(70)
         surface.blit(shadow, (left + icon * 2.2 + 1, cy - label.get_height() // 2 + 2))
@@ -2013,11 +2868,11 @@ class Button:
             progress = (now - start) / 0.45
             if 0 <= progress < 1:
                 layer = pygame.Surface(rect.size, pygame.SRCALPHA)
-                pygame.draw.circle(layer, (255, 255, 255, int(70 * (1 - progress))),
+                aa_circle(layer, (255, 255, 255, int(70 * (1 - progress))),
                                    (pos[0] - rect.x, pos[1] - rect.y),
                                    int(rect.w * (0.1 + 0.9 * ease(progress))))
                 mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-                pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
+                round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=radius)
                 layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
                 surface.blit(layer, rect.topleft)
 
@@ -2045,13 +2900,13 @@ class Button:
         rect = self.rect.inflate(-int(self.rect.w * shrink), -int(self.rect.h * shrink * 1.6))
         if h > 0.02 and self.enabled:
             shadow = pygame.Surface((rect.w + 8, rect.h + 8), pygame.SRCALPHA)
-            pygame.draw.rect(shadow, (0, 0, 0, int(70 * h * (1 - press))),
+            round_rect(shadow, (0, 0, 0, int(70 * h * (1 - press))),
                              shadow.get_rect(), border_radius=14)
             surface.blit(shadow, (rect.x - 4, rect.y - 1))
-        pygame.draw.rect(surface, color, rect, border_radius=10)
+        round_rect(surface, color, rect, border_radius=10)
         if sel > 0.02 or h > 0.02:
             edge = mix(color, (255, 255, 255), 0.25)
-            pygame.draw.rect(surface, edge, rect, width=1, border_radius=10)
+            round_rect(surface, edge, rect, width=1, border_radius=10)
         # Click ripple: a light circle that grows from where it was clicked
         now = time.monotonic()
         for key, pos, start in ripples:
@@ -2062,16 +2917,18 @@ class Button:
                 continue
             layer = pygame.Surface(rect.size, pygame.SRCALPHA)
             radius = int(max(rect.w, rect.h) * (0.2 + 1.1 * ease(progress)))
-            pygame.draw.circle(layer, (255, 255, 255, int(70 * (1 - progress))),
+            aa_circle(layer, (255, 255, 255, int(70 * (1 - progress))),
                                (pos[0] - rect.x, pos[1] - rect.y), radius)
             mask = pygame.Surface(rect.size, pygame.SRCALPHA)
-            pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=10)
+            round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=10)
             layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
             surface.blit(layer, rect.topleft)
             anim.moving = True
         text = self.text
-        room = rect.w - 12 - (16 if self.dot else 0) - (14 if self.menu else 0)
-        if font.size(text)[0] > room:
+        icon_size = int(min(22, rect.h * 0.5))
+        room = rect.w - 12 - (16 if self.dot else 0) - (14 if self.menu else 0) \
+            - (icon_size + 8 if self.icon else 0)
+        if text and font.size(text)[0] > room:
             while len(text) > 1 and font.size(text + "...")[0] > room:
                 text = text[:-1]
             text = text.rstrip() + "..."
@@ -2085,10 +2942,19 @@ class Button:
             else:
                 points = [(ax - 4, ay - 2), (ax + 4, ay - 2), (ax, ay + 3)]
             pygame.draw.polygon(surface, text_color, points)
-        if self.dot and self.enabled:
+        if self.icon and not text:
+            blit_icon(surface, self.icon, (center_x, rect.centery), icon_size,
+                      self.dot or text_color)
+        elif self.icon:
+            total = label.get_width() + icon_size + 8
+            left = center_x - total // 2
+            blit_icon(surface, self.icon, (left + icon_size / 2, rect.centery), icon_size,
+                      self.dot if (self.dot and self.enabled) else text_color)
+            surface.blit(label, label.get_rect(midleft=(left + icon_size + 8, rect.centery)))
+        elif self.dot and self.enabled:
             total = label.get_width() + 16
             left = center_x - total // 2
-            pygame.draw.circle(surface, self.dot, (left + 5, rect.centery), 5)
+            aa_circle(surface, self.dot, (left + 5, rect.centery), 5)
             surface.blit(label, label.get_rect(midleft=(left + 16, rect.centery)))
         else:
             surface.blit(label, label.get_rect(center=(center_x, rect.centery)))
@@ -2194,7 +3060,7 @@ class Mirror:
         self.home_since = time.monotonic()  # the menu slides in
         self.home_map = (1.0, 0, 0)     # menu page: scale and position
         self.home_height = 900
-        self.update = None              # (version, page) of a newer Release
+        self.update = None              # (version, page, setup, sha) of a newer Release
         self.wifi_found = None          # (serial, model) of the console on Wi-Fi
         self.models = {}
         self.fade_since = time.monotonic()  # fade from black between pages
@@ -2208,6 +3074,46 @@ class Mirror:
         self.toolbar_shown = False
         self.buttons = []
         self.info_lines = []            # results shown on the home screen
+        self.tips = []                  # (place, help text) shown on mouse rest
+        self.tip_since = None
+        self.show_more = bool(self.settings.get("show_more", False))
+        self.updater = None             # download of a new version
+        self.recording = False          # video recording running (F10)
+        self.record_since = 0.0
+        self.flash_since = 0.0          # white flash of a screenshot
+        self.record_audio_retry = 0.0
+        # keyboard as a gamepad
+        self.pad_mode = bool(self.settings.get("pad_mode", False))
+        self.pad_keys = dict(PAD_DEFAULTS)
+        saved_keys = self.settings.get("pad_keys")
+        if isinstance(saved_keys, dict):
+            for name, scan in saved_keys.items():
+                if name in PAD_DEFAULTS and isinstance(scan, int):
+                    self.pad_keys[name] = scan
+        self.pad_names = dict(self.settings.get("pad_names") or {})
+        self.pad_down = set()
+        self.pad_logged = 0
+        self.pad_device = None          # (path, info) of the console's own gamepad
+        self.pad_device_serial = None
+        self.pad_device_busy = False
+        self.pad_device_open = None     # the companion that has it open
+        self.pad_setup = None           # the gamepad keys panel, when open
+        # app launcher
+        self.apps_open = False
+        self.apps = []
+        self.apps_serial = None
+        self.apps_screens = [0]
+        self.apps_loading = False
+        self.apps_error = ""
+        self.apps_query = ""
+        self.apps_scroll = 0.0
+        self.apps_tab = self.settings.get("apps_tab", "games")
+        if self.apps_tab not in ("games", "all"):
+            self.apps_tab = "games"
+        self.apps_target = 1 if self.settings.get("apps_screen") == 1 else 0
+        self.apps_pos = None            # where the panel was dragged
+        self.apps_drag = None
+        self.apps_header = pygame.Rect(0, 0, 0, 0)
         self.busy = ""                  # long task running (build, list)
 
         make_dpi_aware()
@@ -2258,7 +3164,8 @@ class Mirror:
         data = dict(self.settings)
         data.update(screen=self.screen_choice, layout=self.layout,
                     quality=self.quality, show_info=self.show_info,
-                    sound=self.sound, control=self.control,
+                    sound=self.sound, control=self.control, show_more=self.show_more,
+                    pad_mode=self.pad_mode, pad_keys=self.pad_keys, pad_names=self.pad_names,
                     console_screen=self.console_screen, refresh=self.refresh, lang=LANG,
                     sizes={k: list(v) for k, v in self.known_sizes.items()})
         data.pop("show_fps", None)
@@ -2509,7 +3416,15 @@ class Mirror:
             threading.Thread(target=self._cool_work, args=(serial, None), daemon=True).start()
 
     def companion_wanted(self):
-        return self.sound != "console" or self.control or self.console_screen != "on"
+        return self.sound != "console" or self.control or self.console_screen != "on" \
+            or (bool(self.views) and self.is_recording())
+
+    def record_sound(self, data):
+        """Companion thread: the console's sound goes into the videos being recorded."""
+        for view in self.views:
+            recorder = view.recorder
+            if recorder is not None:
+                recorder.feed_audio(data)
 
     def ensure_companion(self):
         """Starts, changes or stops the console program (sound, control,
@@ -2533,6 +3448,12 @@ class Mirror:
             return
         if current and current.serial == self.serial and current.alive \
                 and current.sound == self.sound and current.want_control == self.control:
+            if self.record_sound not in current.audio_listeners:
+                current.audio_listeners.append(self.record_sound)
+            if self.is_recording() and not current.has_audio and not current.audio_busy \
+                    and not current.failed and time.monotonic() > self.record_audio_retry:
+                self.record_audio_retry = time.monotonic() + 15
+                threading.Thread(target=current.open_record_audio, daemon=True).start()
             if current.want_screen != self.console_screen and not current.failed:
                 self.companion_busy = True
 
@@ -2555,9 +3476,9 @@ class Mirror:
             threading.Thread(target=current.stop, daemon=True).start()
 
         def start(serial=self.serial, sound=self.sound, control=self.control,
-                  off=self.console_screen):
+                  off=self.console_screen, record=self.is_recording()):
             try:
-                self.companion_ready = Companion(serial, sound, control, off).start()
+                self.companion_ready = Companion(serial, sound, control, off, record).start()
             finally:
                 self.companion_busy = False
                 self.dirty = True
@@ -2651,6 +3572,8 @@ class Mirror:
         self.toast("Move the mouse for the buttons. Esc: back to the menu.", 4)
 
     def go_home(self):
+        self.pad_release_all()
+        self.apps_open = False
         self.uncool_now()
         self.home_since = self.fade_since = time.monotonic()
         self.toast_text = ""
@@ -2678,23 +3601,6 @@ class Mirror:
         self.dirty = True
         self.save()
 
-    def device_text(self):
-        if not self.usb_checked:
-            return (tr("Looking for the console..."), MUTED)
-        if self.usb:
-            return (tr("Plugged in by USB: ready, best picture."), GOOD)
-        if self.wifi_found:
-            serial, model = self.wifi_found
-            name = model or tr("Console")
-            if model and "thor" in model.lower() and "ayn" not in model.lower():
-                name = "AYN " + model
-            return (tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
-                name=name, ip=serial.split(":")[0] if ":" in serial else serial), WIFI)
-        ip = self.args.ip or load_ip()
-        if ip:
-            return (tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip), WIFI)
-        return (tr("No console found. Plug it in by USB, or pair it without a cable."), BAD)
-
     def list_screens_task(self):
         def work():
             self.busy = "Reading the device's screens..."
@@ -2710,21 +3616,575 @@ class Mirror:
                     name = "Main screen" if index == 0 else (
                         "Bottom screen" if index == 1 else f"Screen {index + 1}")
                     size = " x ".join(map(str, sizes[screen_id])) if screen_id in sizes else "?"
-                    lines.append(f"{name}: {size}   (id {screen_id})")
+                    lines.append(f"{tr(name)}: {size}")
+                    log(f"{name}: {size} (id {screen_id})")
                 self.info_lines = lines or ["No screen found."]
             finally:
                 self.busy = ""
                 self.dirty = True
         threading.Thread(target=work, daemon=True).start()
 
+    def start_update(self):
+        if self.update and self.update[2] and (self.updater is None
+                                               or self.updater.state == "failed"):
+            log(f"Updating to {self.update[0]}")
+            self.updater = Updater(self.update[2], self.update[3])
+
+    def check_updater(self):
+        """Main loop: the new version is downloaded -> run its setup and quit."""
+        upd = self.updater
+        if upd and upd.state == "ready":
+            self.dirty = True
+            return not upd.install()
+        if upd and upd.state == "downloading":
+            self.dirty = True
+        return True
+
+    # -- keyboard as a gamepad (F6) ------------------------------------------
+
+    def pad_by_scan(self):
+        return {scan: name for name, scan in self.pad_keys.items()}
+
+    def set_pad_mode(self, on):
+        if on == self.pad_mode:
+            return
+        self.pad_release_all()
+        self.pad_mode = on
+        if on and self.serial and not self.pad_device_busy \
+                and self.pad_device_serial != self.serial:
+            self.find_pad_device()
+        if on and not self.control:
+            self.set_control(True)          # the gamepad goes through control
+        self.save()
+        self.dirty = True
+        if self.state == "mirror":
+            self.toast("Keyboard: gamepad (F6 to type again)" if on else "Keyboard: typing")
+
+    def pad_press(self, name, down):
+        if down == (name in self.pad_down):
+            return                          # held: no repeats
+        if down:
+            self.pad_down.add(name)
+        else:
+            self.pad_down.discard(name)
+        companion = self.companion
+        if not self.controlling():
+            return
+        if self.pad_device and self.pad_device_serial == self.serial:
+            events = self.pad_events(name, down)
+            if events is not None:
+                if self.pad_device_open is not companion:
+                    companion.evdev_open(self.pad_device[0])
+                    self.pad_device_open = companion
+                if events:
+                    companion.evdev(events)
+                return
+        elif not self.pad_device_busy and self.pad_device_serial != self.serial:
+            self.find_pad_device()
+        code = PAD_ANDROID_KEYS.get(name)
+        if code is not None:
+            companion.pad_key(0 if down else 1, self.key_screen(), code)
+        if code is None or name in ("l2", "r2"):
+            companion.pad_axes(self.key_screen(), self.pad_axes())
+
+    def find_pad_device(self):
+        """Background: the console's gamepad device, to press its buttons for real."""
+        self.pad_device_busy = True
+        serial = self.serial
+
+        def work():
+            try:
+                found = find_gamepad(serial)
+                self.pad_device = found
+                log(f"Gamepad: console pad {found[0] if found else 'not found'}"
+                    + (f", keys {sorted(found[1]['codes'])}, axes {sorted(found[1]['ranges'])}"
+                       if found else ""))
+            except Exception as exc:
+                log(f"Gamepad: {exc}")
+                self.pad_device = None
+            finally:
+                self.pad_device_serial = serial
+                self.pad_device_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def pad_events(self, name, down):
+        """Linux input events for this gamepad change, or None when the console's
+        pad cannot do it (then it is sent as an Android key instead)."""
+        info = self.pad_device[1]
+        codes, ranges = info["codes"], info["ranges"]
+        held = self.pad_down
+
+        def axis(axis_name, amount):
+            low, high = ranges[axis_name]
+            middle = (low + high) / 2
+            return (3, EVDEV_ABS[axis_name], int(round(middle + amount * (high - middle)
+                                                       if amount >= 0
+                                                       else middle + amount * (middle - low))))
+
+        def trigger(axis_name, on):
+            low, high = ranges[axis_name]
+            return (3, EVDEV_ABS[axis_name], high if on else low)
+        if name in PAD_EVDEV_KEYS:
+            code = PAD_EVDEV_KEYS[name]
+            return [(1, code, 1 if down else 0)] if code in codes else None
+        if name in ("up", "down", "left", "right"):
+            if "ABS_HAT0X" in ranges and "ABS_HAT0Y" in ranges:
+                x = ("right" in held) - ("left" in held)
+                y = ("down" in held) - ("up" in held)
+                return [(3, 16, x), (3, 17, y)]
+            code = {"up": 0x220, "down": 0x221, "left": 0x222, "right": 0x223}[name]
+            return [(1, code, 1 if down else 0)] if code in codes else None
+        if name in ("l2", "r2"):
+            right_rx = info.get("right_rx", False)
+            axis_name = ("ABS_Z" if right_rx else "ABS_BRAKE") if name == "l2" else \
+                ("ABS_RZ" if right_rx else "ABS_GAS")
+            events = []
+            if axis_name in ranges:
+                events.append(trigger(axis_name, down))
+            code = 0x138 if name == "l2" else 0x139
+            if code in codes:
+                events.append((1, code, 1 if down else 0))
+            return events or None
+        lx, ly, rx, ry, _, _ = self.pad_axes()
+        if name.startswith("ls_"):
+            if "ABS_X" not in ranges or "ABS_Y" not in ranges:
+                return None
+            return [axis("ABS_X", lx), axis("ABS_Y", ly)]
+        right = ("ABS_RX", "ABS_RY") if info.get("right_rx") else ("ABS_Z", "ABS_RZ")
+        if right[0] not in ranges or right[1] not in ranges:
+            return None
+        return [axis(right[0], rx), axis(right[1], ry)]
+
+    def pad_axes(self):
+        held = self.pad_down
+
+        def stick(prefix):
+            x = (f"{prefix}_right" in held) - (f"{prefix}_left" in held)
+            y = (f"{prefix}_down" in held) - (f"{prefix}_up" in held)
+            if x and y:
+                x, y = x * 0.7071, y * 0.7071
+            return float(x), float(y)
+        lx, ly = stick("ls")
+        rx, ry = stick("rs")
+        return (lx, ly, rx, ry, 1.0 if "l2" in held else 0.0, 1.0 if "r2" in held else 0.0)
+
+    def pad_release_all(self):
+        for name in list(self.pad_down):
+            self.pad_press(name, False)
+        self.pad_down.clear()
+
+    def open_pad_setup(self):
+        self.pad_setup = {"wait": None}
+        self.dropdown = None
+        self.dirty = True
+
+    def pad_setup_key(self, event):
+        wait = self.pad_setup["wait"]
+        if wait is None:
+            if event.key == pygame.K_ESCAPE:
+                self.close_pad_setup()
+            return
+        if event.key == pygame.K_ESCAPE:
+            self.pad_setup["wait"] = None
+        else:
+            scan = event.scancode
+            old = self.pad_keys.get(wait)
+            for name, other in self.pad_keys.items():
+                if other == scan and name != wait:
+                    self.pad_keys[name] = old   # the two swap their keys
+            self.pad_keys[wait] = scan
+            name = pygame.key.name(event.key)
+            if name:
+                self.pad_names[str(scan)] = name.upper() if len(name) == 1 else name.title()
+            # the next one, to set them all quickly
+            order = [n for n, _, _, _ in PAD_ACTIONS]
+            index = order.index(wait) + 1
+            self.pad_setup["wait"] = order[index] if index < len(order) \
+                and self.pad_setup.get("chain") else None
+            self.save()
+        self.dirty = True
+
+    def close_pad_setup(self):
+        self.pad_setup = None
+        self.save()
+        self.dirty = True
+
+    def reset_pad_keys(self):
+        self.pad_keys = dict(PAD_DEFAULTS)
+        self.pad_setup["wait"] = None
+        self.save()
+
+    def draw_pad_setup(self, mouse):
+        """The keys of the gamepad: click one, press the new key."""
+        win_w, win_h = self.window.get_size()
+        veil = pygame.Surface((win_w, win_h), pygame.SRCALPHA)
+        veil.fill((0, 0, 0, 190))
+        self.window.blit(veil, (0, 0))
+        held = pygame.mouse.get_pressed()[0]
+        rows = (len(PAD_ACTIONS) + 1) // 2
+        row_h = 40
+        width = min(880, win_w - 30)
+        height = min(win_h - 30, 150 + rows * row_h + 70)
+        scale = min(1.0, (win_h - 30) / (150 + rows * row_h + 70))
+        row_h = int(row_h * scale)
+        x, y = (win_w - width) // 2, (win_h - height) // 2
+        round_rect(self.window, (26, 26, 33), (x, y, width, height), border_radius=16)
+        round_rect(self.window, (78, 78, 94), (x, y, width, height), width=1, border_radius=16)
+        blit_icon(self.window, "gamepad", (x + 38, y + 38), 30, ACCENT)
+        self.window.blit(self.title_font.render(tr("Gamepad keys"), True, TEXT), (x + 64, y + 16))
+        hint = tr("Click a button, then press the key you want. Esc: cancel.")
+        self.window.blit(self.small.render(hint, True, MUTED), (x + 24, y + 70))
+        buttons = []
+        col_w = (width - 60) // 2
+        top = y + 104
+        wait = self.pad_setup["wait"]
+        for i, (name, label, _, _) in enumerate(PAD_ACTIONS):
+            cx = x + 20 + (i // rows) * (col_w + 20)
+            cy = top + (i % rows) * row_h
+            row = pygame.Rect(cx, cy, col_w, row_h - 6)
+            hover = row.collidepoint(mouse)
+            waiting = wait == name
+            fill = mix((34, 34, 42), ACCENT, 0.25) if waiting else \
+                ((44, 44, 54) if hover else (34, 34, 42))
+            round_rect(self.window, fill, row, border_radius=9)
+            text = self.small.render(tr(label), True, TEXT)
+            self.window.blit(text, (row.x + 14, row.centery - text.get_height() // 2))
+            cap_text = tr("Press a key...") if waiting else \
+                scan_name(self.pad_keys.get(name), self.pad_names)
+            cap = self.small.render(cap_text, True, ACCENT_TEXT if waiting else TEXT)
+            cap_rect = pygame.Rect(0, 0, max(60, cap.get_width() + 22), row.h - 10)
+            cap_rect.midright = (row.right - 8, row.centery)
+            round_rect(self.window, ACCENT if waiting else (60, 60, 74), cap_rect,
+                       border_radius=7)
+            self.window.blit(cap, cap.get_rect(center=cap_rect.center))
+            if waiting:
+                self.anim.moving = True
+
+            def choose(name=name):
+                self.pad_setup["wait"] = None if self.pad_setup["wait"] == name else name
+                self.pad_setup["chain"] = False
+            buttons.append(Button(row, "", choose, kind="ghost", key=f"pk:{name}"))
+        by = y + height - 58
+        done = Button((x + width - 160, by, 140, 42), tr("Done"), self.close_pad_setup,
+                      kind="go", key="pk:done", icon="check")
+        reset = Button((x + width - 320, by, 150, 42), tr("Reset"), self.reset_pad_keys,
+                       kind="small", key="pk:reset", icon="update")
+
+        def all_keys():
+            self.pad_setup["wait"] = PAD_ACTIONS[0][0]
+            self.pad_setup["chain"] = True
+        chain = Button((x + 20, by, 200, 42), tr("Set them all"), all_keys, kind="small",
+                       key="pk:all", icon="gamepad")
+        for b in (done, reset, chain):
+            b.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+        self.buttons = [done, reset, chain] + buttons
+
+    # -- app launcher (F8) -------------------------------------------------------
+
+    def open_apps(self):
+        if self.state != "mirror" or not self.serial:
+            self.toast("Start mirroring first")
+            return
+        self.apps_open = True
+        self.apps_scroll = 0.0
+        self.apps_query = ""
+        self.dropdown = None
+        if self.apps_serial != self.serial or not self.apps:
+            self.load_apps()
+        self.dirty = True
+
+    def close_apps(self):
+        self.apps_open = False
+        self.dirty = True
+
+    def load_apps(self):
+        if self.apps_loading:
+            return
+        self.apps_loading = True
+        self.apps_error = ""
+        serial = self.serial
+
+        def work():
+            try:
+                apps, screens = read_apps(serial)
+                self.apps, self.apps_screens, self.apps_serial = apps, screens, serial
+                if not apps:
+                    self.apps_error = "No app found."
+            except Exception as exc:
+                log(f"App list: {exc}")
+                self.apps_error = str(exc)
+            finally:
+                self.apps_loading = False
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def launch_app(self, app):
+        screen = self.apps_target if len(self.apps_screens) > 1 else 0
+        display = self.apps_screens[screen] if screen < len(self.apps_screens) else 0
+        serial = self.serial
+        self.close_apps()
+        self.toast(tr("Opening {name}...").format(name=app["label"]))
+        log(f"Launching {app['component']} on display {display}")
+
+        def work():
+            out = adb("-s", serial, "shell", "am", "start", "--display", str(display),
+                      "-a", "android.intent.action.MAIN",
+                      "-c", "android.intent.category.LAUNCHER", "-n", app["component"],
+                      timeout=10)
+            if "Error" in out:
+                log(f"Launch: {out.strip()}")
+                self.toast(tr("Could not open {name}").format(name=app["label"]), 4)
+        threading.Thread(target=work, daemon=True).start()
+
+    def shown_apps(self):
+        query = self.apps_query.lower().strip()
+        apps = [a for a in self.apps
+                if (self.apps_tab == "all" or a["kind"] == "game")
+                and (not query or query in a["label"].lower())]
+        apps.sort(key=lambda a: (a["kind"] != "game", a["label"].lower()))
+        return apps
+
+    def apps_key(self, event):
+        if event.key == pygame.K_ESCAPE:
+            self.close_apps()
+        elif event.key == pygame.K_BACKSPACE:
+            self.apps_query = self.apps_query[:-1]
+            self.apps_scroll = 0.0
+        elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            apps = self.shown_apps()
+            if apps:
+                self.launch_app(apps[0])
+        elif event.unicode and event.unicode.isprintable() and len(self.apps_query) < 40:
+            self.apps_query += event.unicode
+            self.apps_scroll = 0.0
+        self.dirty = True
+
+    def draw_apps(self, mouse):
+        """The console's games and apps: click one to open it on the console."""
+        win_w, win_h = self.window.get_size()
+        held = pygame.mouse.get_pressed()[0]
+        self.tips = []
+        # A side panel that can be dragged by its title: the game stays in view
+        width, height = min(640, win_w - 20), min(win_h - 20, 900)
+        if self.apps_pos is None:
+            self.apps_pos = (win_w - width - 12, (win_h - height) // 2)
+        x = int(min(max(0, self.apps_pos[0]), win_w - width))
+        y = int(min(max(0, self.apps_pos[1]), win_h - 60))
+        self.apps_pos = (x, y)
+        panel = pygame.Rect(x, y, width, height)
+        shadow = pygame.Surface((width + 24, height + 24), pygame.SRCALPHA)
+        round_rect(shadow, (0, 0, 0, 110), shadow.get_rect(), border_radius=24)
+        self.window.blit(shadow, (x - 12, y - 6))
+        round_rect(self.window, (24, 24, 30), panel, border_radius=16)
+        round_rect(self.window, (78, 78, 94), panel, width=1, border_radius=16)
+        self.apps_header = pygame.Rect(x, y, width - 64, 62)
+        grip = self.apps_header.collidepoint(mouse) or self.apps_drag is not None
+        for gx in (0, 6):
+            for gy in (0, 6, 12):
+                aa_circle(self.window, ACCENT if grip else (90, 90, 104),
+                          (x + 16 + gx, y + 25 + gy), 2)
+        buttons = []
+        blit_icon(self.window, "grid", (x + 50, y + 36), 26, ACCENT)
+        self.window.blit(self.title_font.render(tr("Apps"), True, TEXT), (x + 74, y + 14))
+        if grip:
+            self.add_tip(self.apps_header, tr("Drag to move the panel"))
+        close = Button((x + width - 56, y + 14, 42, 42), "", self.close_apps, kind="small",
+                       key="apps:close", icon="close")
+        close.draw(self.window, self.small, mouse, self.anim, self.ripples, held)
+        buttons.append(close)
+        # search box, tabs, which screen
+        bar_y = y + 70
+        box = pygame.Rect(x + 20, bar_y, int(width * 0.52), 42)
+        round_rect(self.window, (38, 38, 48), box, border_radius=10)
+        blit_icon(self.window, "search", (box.x + 20, box.centery), 18, MUTED)
+        caret = "|" if int(time.monotonic() * 2) % 2 == 0 else " "
+        text = self.apps_query + caret if self.apps_query else tr("Type to search")
+        self.window.blit(self.small.render(text, True, TEXT if self.apps_query else MUTED),
+                         (box.x + 38, box.centery - 11))
+        self.anim.moving = True
+        tabs_x = box.right + 12
+        buttons += self.segmented(self.window, "apps_tab",
+                                  (tabs_x, bar_y, x + width - 20 - tabs_x, 42), [
+            (tr("Games"), lambda: self.set_apps_tab("games"), self.apps_tab == "games"),
+            (tr("All"), lambda: self.set_apps_tab("all"), self.apps_tab == "all"),
+        ], mouse, held)
+        bar_y += 52
+        if len(self.apps_screens) > 1:
+            label = self.small.render(tr("Open on:"), True, MUTED)
+            self.window.blit(label, (x + 22, bar_y + 21 - label.get_height() // 2))
+            left = x + 30 + label.get_width()
+            buttons += self.segmented(self.window, "apps_screen",
+                                      (left, bar_y, x + width - 20 - left, 42), [
+                (tr("Top screen"), lambda: self.set_apps_target(0), self.apps_target == 0),
+                (tr("Bottom screen"), lambda: self.set_apps_target(1), self.apps_target == 1),
+            ], mouse, held)
+            bar_y += 52
+        # the grid
+        area = pygame.Rect(x + 12, bar_y + 6, width - 24, y + height - bar_y - 16)
+        if self.apps_loading:
+            dots = "." * (1 + int(time.monotonic() * 2.5) % 3)
+            label = self.font.render(tr("Reading the console's apps") + dots, True, MUTED)
+            self.window.blit(label, label.get_rect(center=area.center))
+            self.buttons = buttons
+            return
+        apps = self.shown_apps()
+        if not apps:
+            message = self.apps_error or ("No game found: try All." if self.apps_tab == "games"
+                                          else "Nothing found.")
+            label = self.font.render(tr(message), True, MUTED)
+            self.window.blit(label, label.get_rect(center=area.center))
+            self.buttons = buttons
+            return
+        tile_w, tile_h = 148, 136
+        cols = max(1, area.w // tile_w)
+        tile_w = area.w // cols
+        rows = (len(apps) + cols - 1) // cols
+        max_scroll = max(0, rows * tile_h - area.h)
+        self.apps_scroll = max(0.0, min(self.apps_scroll, max_scroll))
+        scroll = self.anim.go("apps_scroll", self.apps_scroll, 18)
+        clip = self.window.get_clip()
+        self.window.set_clip(area)
+        for i, app in enumerate(apps):
+            tile = pygame.Rect(area.x + (i % cols) * tile_w, area.y + (i // cols) * tile_h
+                               - int(scroll), tile_w, tile_h)
+            if tile.bottom < area.y or tile.top > area.bottom:
+                continue
+            inner = tile.inflate(-10, -10)
+            hover = inner.collidepoint(mouse) and area.collidepoint(mouse)
+            lift = self.anim.go(("hover", "app:" + app["component"]), 1.0 if hover else 0.0, 18)
+            if lift > 0.02:
+                round_rect(self.window, mix((26, 26, 33), (56, 56, 70), lift), inner,
+                           border_radius=14)
+            surf = app.get("icon")
+            icon_y = inner.y + 12 - int(3 * lift)
+            if surf is not None:
+                self.window.blit(surf, (inner.centerx - 32, icon_y))
+            else:
+                round_rect(self.window, (60, 60, 74), (inner.centerx - 32, icon_y, 64, 64),
+                           border_radius=14)
+                letter = self.font.render(app["label"][:1].upper(), True, TEXT)
+                self.window.blit(letter, letter.get_rect(center=(inner.centerx, icon_y + 32)))
+            lines = self.label_lines(app["label"], self.small, inner.w - 10, 2)
+            for j, line in enumerate(lines):
+                label = self.small.render(line, True, TEXT if lift < 0.5 else (255, 255, 255))
+                self.window.blit(label, label.get_rect(midtop=(inner.centerx,
+                                                               icon_y + 70 + j * 20)))
+            if hover and any(part.endswith("…") for part in lines):
+                self.add_tip(inner, app["label"])
+            if area.colliderect(tile):
+                visible = tile.clip(area)
+                buttons.append(Button(visible, "", (lambda a=app: self.launch_app(a)),
+                                      kind="ghost", key="app:" + app["component"]))
+        self.window.set_clip(clip)
+        if not held:
+            self.draw_tip(mouse)
+        if max_scroll:
+            bar_h = max(30, int(area.h * area.h / (rows * tile_h)))
+            bar_y2 = area.y + int((area.h - bar_h) * scroll / max_scroll)
+            round_rect(self.window, (70, 70, 86), (area.right - 4, bar_y2, 4, bar_h),
+                       border_radius=2)
+        self.buttons = buttons
+
+    def label_lines(self, text, font, width, most):
+        """Text on at most `most` lines; long words are cut, the end gets "…"."""
+        lines, line = [], ""
+        for word in text.split():
+            if font.size(word)[0] > width:          # a word longer than the line
+                while len(word) > 1 and font.size(word + "…")[0] > width:
+                    word = word[:-1]
+                word += "…"
+            test = f"{line} {word}".strip()
+            if font.size(test)[0] <= width:
+                line = test
+            else:
+                lines.append(line)
+                line = word
+        if line:
+            lines.append(line)
+        if len(lines) > most:
+            last = lines[most - 1]
+            while last and font.size(last + "…")[0] > width:
+                last = last[:-1]
+            lines = lines[:most - 1] + [last.rstrip() + "…"]
+        return lines
+
+    def set_apps_tab(self, tab):
+        self.apps_tab = tab
+        self.apps_scroll = 0.0
+        self.settings["apps_tab"] = tab
+
+    def set_apps_target(self, screen):
+        self.apps_target = screen
+        self.settings["apps_screen"] = screen
+
+    # -- screenshots (F9) and videos (F10) --------------------------------
+
+    def capture_name(self, view):
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        part = "" if len(self.views) == 1 else ("_top" if view.name == "main" else "_bottom")
+        return os.path.join(captures_folder(), f"ThorMirror_{stamp}{part}")
+
+    def take_screenshot(self):
+        if self.state != "mirror":
+            return
+        saved = 0
+        for view in self.views:
+            try:
+                saved += view.screenshot(self.capture_name(view) + ".png")
+            except Exception as exc:
+                log(f"Screenshot failed: {exc}")
+        if saved:
+            self.flash_since = time.monotonic()
+            self.toast(tr("Screenshot saved in Videos\\Thor Mirror") if saved == 1 else
+                       tr("{n} screenshots saved in Videos\\Thor Mirror").format(n=saved))
+            log(f"Screenshot: {saved} picture(s)")
+        else:
+            self.toast("No picture yet")
+
+    def is_recording(self):
+        return any(view.recorder for view in self.views)
+
+    def toggle_recording(self):
+        if self.state != "mirror":
+            return
+        if self.is_recording():
+            files = []
+            for view in self.views:
+                files += view.stop_recording()
+            seconds = int(time.monotonic() - self.record_since)
+            log(f"Recording stopped after {seconds} s: {files}")
+            self.toast(tr("Video saved in Videos\\Thor Mirror ({t})").format(
+                t=f"{seconds // 60}:{seconds % 60:02d}") if files
+                else tr("Nothing was recorded"), 4)
+            self.dirty = True
+            return
+        if not self.views or not any(v.has_picture() for v in self.views):
+            self.toast("No picture yet")
+            return
+        with_sound = os.path.isfile(os.path.join(HERE, SERVER_JAR))
+        for view in self.views:
+            view.start_recording(self.capture_name(view), with_sound)
+        self.record_since = time.monotonic()
+        self.record_audio_retry = 0.0
+        self.toast(tr("Recording (F10 to stop).") if len(self.views) == 1
+                   else tr("Recording, one video per screen (F10 to stop)."), 3.5)
+        self.dirty = True
+
+    def open_captures(self):
+        folder = captures_folder()
+        self.open_path(folder)
+
     def open_folder(self):
+        self.open_path(HERE)
+
+    def open_path(self, path):
         try:
             if os.name == "nt":
-                os.startfile(HERE)
+                os.startfile(path)
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", HERE])
+                subprocess.Popen(["open", path])
             else:
-                subprocess.Popen(["xdg-open", HERE])
+                subprocess.Popen(["xdg-open", path])
         except OSError:
             pass
 
@@ -2837,12 +4297,13 @@ class Mirror:
             lines.append(line)
         return lines
 
-    def segmented(self, page, key, rect, items, mouse, held, font=None, colors=None):
+    def segmented(self, page, key, rect, items, mouse, held, font=None, colors=None,
+                  tips=None):
         """A row of choices with a gold pill that slides to the chosen one.
         items: [(text, action, selected)]. Returns Buttons for the clicks."""
         font = font or (self.font if rect[3] >= 44 else self.small)
         x, y, w, h = rect
-        pygame.draw.rect(page, PANEL, rect, border_radius=12)
+        round_rect(page, PANEL, rect, border_radius=12)
         count = len(items)
         each = (w - 8) / count
         chosen = next((i for i, item in enumerate(items) if item[2]), None)
@@ -2851,12 +4312,14 @@ class Mirror:
             seg = pygame.Rect(int(x + 4 + i * each), y + 4, int(each), h - 8)
             button = Button(seg, text, action, kind="ghost")
             button.key = f"{key}:{i}"
+            if tips and i < len(tips):
+                self.add_tip(seg, tips[i])
             hover = self.anim.go(("hover", button.key), 1.0 if seg.collidepoint(mouse) else 0.0, 18)
             press = self.anim.go(("press", button.key),
                                  1.0 if (seg.collidepoint(mouse) and held) else 0.0, 30)
             if hover > 0.01 and i != chosen:
                 layer = pygame.Surface(seg.size, pygame.SRCALPHA)
-                pygame.draw.rect(layer, (255, 255, 255, int(22 * hover + 18 * press)),
+                round_rect(layer, (255, 255, 255, int(22 * hover + 18 * press)),
                                  layer.get_rect(), border_radius=9)
                 page.blit(layer, seg.topleft)
             buttons.append(button)
@@ -2874,9 +4337,9 @@ class Mirror:
                 pill_color = mix(colors[low], colors[high], px - low)
             else:
                 pill_color = ACCENT
-            pygame.draw.rect(glow, (*pill_color, 45), glow.get_rect(), border_radius=14)
+            round_rect(glow, (*pill_color, 45), glow.get_rect(), border_radius=14)
             page.blit(glow, (pill.x - 6, pill.y - 6))
-            pygame.draw.rect(page, pill_color, pill, border_radius=9)
+            round_rect(page, pill_color, pill, border_radius=9)
         else:
             px = -10.0
         now = time.monotonic()
@@ -2898,14 +4361,87 @@ class Mirror:
                     seg = button.rect
                     layer = pygame.Surface(seg.size, pygame.SRCALPHA)
                     radius = int(max(seg.w, seg.h) * (0.2 + 1.1 * ease(progress)))
-                    pygame.draw.circle(layer, (255, 255, 255, int(60 * (1 - progress))),
+                    aa_circle(layer, (255, 255, 255, int(60 * (1 - progress))),
                                        (pos[0] - seg.x, pos[1] - seg.y), radius)
                     mask = pygame.Surface(seg.size, pygame.SRCALPHA)
-                    pygame.draw.rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=9)
+                    round_rect(mask, (255, 255, 255, 255), mask.get_rect(), border_radius=9)
                     layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
                     page.blit(layer, seg.topleft)
                     self.anim.moving = True
         return buttons
+
+    def device_status(self):
+        """(icon, short text, colour, longer help) of the console, for the menu."""
+        if not self.usb_checked:
+            return ("search", tr("Looking for the console..."), MUTED, "")
+        if self.usb:
+            return ("usb", tr("Connected by USB"), GOOD,
+                    tr("Plugged in by USB: ready, best picture."))
+        if self.wifi_found:
+            serial, model = self.wifi_found
+            name = model or tr("Console")
+            if model and "thor" in model.lower() and "ayn" not in model.lower():
+                name = "AYN " + model
+            ip = serial.split(":")[0] if ":" in serial else serial
+            return ("wifi", tr("{name} on Wi-Fi").format(name=name), WIFI,
+                    tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
+                        name=name, ip=ip))
+        ip = self.args.ip or load_ip()
+        if ip:
+            return ("wifi", tr("Wi-Fi ({ip})").format(ip=ip), WIFI,
+                    tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip))
+        return ("alert", tr("No console found"), BAD,
+                tr("No console found. Plug it in by USB, or pair it without a cable."))
+
+    def device_text(self):
+        _, _, color, text = self.device_status()
+        return (text or tr("Looking for the console..."), color)
+
+    def add_tip(self, rect, text):
+        """Help text shown when the mouse rests on this place (page coordinates)."""
+        if text:
+            self.tips.append((pygame.Rect(rect), text))
+
+    def draw_tip(self, mouse, to_window=lambda r: r):
+        """The help bubble of the place under the mouse, after a short rest."""
+        now = time.monotonic()
+        found = None
+        for rect, text in reversed(self.tips):
+            if to_window(rect).collidepoint(mouse):
+                found = (text, to_window(rect))
+                break
+        if not found:
+            self.tip_since = None
+            return
+        text, rect = found
+        if self.tip_since is None or self.tip_since[0] != text:
+            self.tip_since = (text, now)
+        wait = now - self.tip_since[1] - 0.45
+        if wait < 0:
+            self.anim.moving = True
+            return
+        level = ease(min(1.0, wait / 0.15))
+        if level < 1:
+            self.anim.moving = True
+        win_w, win_h = self.window.get_size()
+        lines = self.wrap(text, self.small, 340)
+        surfs = [self.small.render(line, True, TEXT) for line in lines]
+        w = max(s.get_width() for s in surfs) + 28
+        h = sum(s.get_height() for s in surfs) + 18
+        x = min(max(8, mouse[0] - w // 2), win_w - w - 8)
+        y = rect.bottom + 8
+        if y + h > win_h - 8:
+            y = rect.top - h - 8
+        bubble = pygame.Surface((w, h + 8), pygame.SRCALPHA)
+        round_rect(bubble, (0, 0, 0, 110), (2, 4, w - 2, h + 2), border_radius=12)
+        round_rect(bubble, (40, 40, 50), (0, 0, w, h), border_radius=10)
+        round_rect(bubble, (86, 86, 104), (0, 0, w, h), width=1, border_radius=10)
+        yy = 9
+        for surf in surfs:
+            bubble.blit(surf, (14, yy))
+            yy += surf.get_height()
+        bubble.set_alpha(int(255 * level))
+        self.window.blit(bubble, (x, y + int(4 * (1 - level))))
 
     def draw_home(self, mouse):
         win_w, win_h = self.window.get_size()
@@ -2913,7 +4449,7 @@ class Mirror:
         now = time.monotonic()
         width = min(760, win_w - 40)
         page_w = width + 40
-        page = pygame.Surface((page_w, 1400), pygame.SRCALPHA)
+        page = pygame.Surface((page_w, 1600), pygame.SRCALPHA)
         content_h = self.home_height
         scale = min(1.0, (win_h - 20) / content_h)
         out_w, out_h = int(page_w * scale), int(content_h * scale)
@@ -2922,60 +4458,56 @@ class Mirror:
         if enter < 1:
             self.anim.moving = True
         oy += int(24 * (1 - enter))
+        window_mouse = mouse
         mouse = ((mouse[0] - ox) / scale, (mouse[1] - oy) / scale)
         self.home_map = (scale, ox, oy)
         held = pygame.mouse.get_pressed()[0]
         x, y = 20, 10
         half = (width - 20) // 2
         buttons = []
+        self.tips = []
 
-        def heading(text, at_x, at_y):
-            page.blit(self.font.render(tr(text), True, (200, 200, 212)), (at_x, at_y))
-
-        def hint(text, at_x, at_y, w, color=MUTED):
-            lines = self.wrap(text, self.small, w)
-            for i, line in enumerate(lines):
-                page.blit(self.small.render(line, True, color), (at_x, at_y + i * 22))
-            return len(lines) * 22
+        def heading(text, at_x, at_y, icon_name=None):
+            color = (200, 200, 212)
+            if icon_name:
+                blit_icon(page, icon_name, (at_x + 10, at_y + 15), 19, MUTED)
+                at_x += 28
+            page.blit(self.font.render(tr(text), True, color), (at_x, at_y))
 
         # Title, and the language at the top right
         title = self.title_font.render(APP, True, TEXT)
         page.blit(title, (x, y))
-        version = self.small.render(f"v{VERSION}  ·  {tr('made for the AYN Thor')}", True, MUTED)
-        page.blit(version, (x + title.get_width() + 14, y + 16))
-        buttons += self.segmented(page, "lang", (x + width - 120, y + 4, 120, 38), [
+        version = self.small.render(f"v{VERSION}", True, MUTED)
+        page.blit(version, (x + title.get_width() + 12, y + 17))
+        self.add_tip((x, y, title.get_width() + version.get_width() + 14, 44),
+                     tr("made for the AYN Thor"))
+        buttons += self.segmented(page, "lang", (x + width - 110, y + 4, 110, 38), [
             ("EN", lambda: self.set_lang("en"), LANG == "en"),
             ("FR", lambda: self.set_lang("fr"), LANG == "fr"),
         ], mouse, held)
-        y += 56
+        y += 58
 
-        # A new version on GitHub
-        if self.update:
-            version_new, url = self.update
-            pygame.draw.rect(page, (28, 52, 36), (x, y, width, 46), border_radius=10)
-            pygame.draw.rect(page, GOOD, (x, y, width, 46), width=1, border_radius=10)
-            page.blit(self.font.render(tr("New version {v} available").format(v=version_new),
-                                       True, GOOD), (x + 16, y + 10))
-            get = Button((x + width - 160, y + 6, 150, 34), tr("Download"),
-                         lambda: open_url(url), kind="go")
-            get.draw(page, self.small, mouse, self.anim, self.ripples, held)
-            buttons.append(get)
-            y += 58
-
-        # The console: a coloured dot that breathes
-        text, color = self.device_text()
-        pygame.draw.rect(page, PANEL, (x, y, width, 46), border_radius=10)
+        # The console: a short pill with an icon and a dot that breathes
+        icon_name, text, color, longer = self.device_status()
+        label = self.font.render(text, True, TEXT)
+        pill = pygame.Rect(x, y, label.get_width() + 78, 42)
+        round_rect(page, PANEL, pill, border_radius=21)
+        round_rect(page, mix(PANEL, color, 0.35), pill, width=1, border_radius=21)
         pulse = 0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 200).x
-        halo = pygame.Surface((30, 30), pygame.SRCALPHA)
-        pygame.draw.circle(halo, (*color, int(70 * pulse)), (15, 15), 7 + int(6 * pulse))
-        page.blit(halo, (x + 7, y + 8))
-        pygame.draw.circle(page, color, (x + 22, y + 23), 7)
-        page.blit(self.font.render(text, True, TEXT), (x + 42, y + 10))
+        halo = pygame.Surface((34, 34), pygame.SRCALPHA)
+        aa_circle(halo, (*color, int(55 * pulse)), (17, 17), 10 + int(6 * pulse))
+        page.blit(halo, (x + 6, y + 4))
+        blit_icon(page, icon_name, (x + 23, y + 21), 22, color)
+        page.blit(label, (x + 46, y + 21 - label.get_height() // 2))
+        self.add_tip(pill, longer)
         self.anim.moving = True
-        y += 64
+        # A new version on GitHub: a small green pill on the same line
+        if self.update:
+            buttons += self.draw_update_pill(page, pill.right + 12, y, x + width, mouse, held)
+        y += 58
 
         both = self.screen_choice == "both"
-        heading("Screen", x, y)
+        heading("Screen", x, y, "screens")
         y += 34
         buttons += self.segmented(page, "screen", (x, y, width, 50), [
             (tr("Main screen"), lambda: self.set_screen("main"), self.screen_choice == "main"),
@@ -2987,115 +4519,102 @@ class Mirror:
         open_level = self.anim.go("layout_row", 1.0 if both else 0.0, 14)
         if open_level > 0.01:
             row = pygame.Surface((width, 44), pygame.SRCALPHA)
+            saved = len(self.tips)
             row_buttons = self.segmented(row, "layout", (0, 0, width, 42), [
                 (tr("Stacked"), lambda: self.set_layout("stacked"), self.layout == "stacked"),
                 (tr("Side by side"), lambda: self.set_layout("side"), self.layout == "side"),
                 (tr("Thor view"), lambda: self.set_layout("thor"), self.layout == "thor"),
-            ], (mouse[0] - x, mouse[1] - y), held)
+            ], (mouse[0] - x, mouse[1] - y), held, tips=[
+                tr("Stacked, like on the console"), "",
+                tr("Thor view: the console's buttons light up when you press them")])
+            self.tips[saved:] = [(r.move(x, y), t) for r, t in self.tips[saved:]]
             row.set_alpha(int(255 * open_level))
             page.blit(row, (x, y))
             if open_level > 0.5:
                 for button in row_buttons:
                     button.rect.move_ip(x, y)
                 buttons += row_buttons
+            else:
+                del self.tips[saved:]
             y += int(52 * open_level)
         y += 8
 
-        heading("Quality", x, y)
+        heading("Quality", x, y, "pulse")
         y += 34
         buttons += self.segmented(page, "quality", (x, y, width, 50), [
             (tr(QUALITIES[q][0]), (lambda q=q: self.choose_quality(q)), self.quality == q)
             for q in QUALITY_ORDER
-        ], mouse, held, colors=[QUALITY_COLORS[q] for q in QUALITY_ORDER])
-        y += 56
-        label, _, usb, wifi = QUALITIES[self.quality]
-        y += hint(f"{tr(QUALITY_HINTS[self.quality])}   USB {usb} Mbit/s · Wi-Fi {wifi} Mbit/s",
-                  x, y, width) + 14
+        ], mouse, held, colors=[QUALITY_COLORS[q] for q in QUALITY_ORDER], tips=[
+            f"{tr(QUALITY_HINTS[q])}  USB {QUALITIES[q][2]} Mbit/s · Wi-Fi {QUALITIES[q][3]} Mbit/s"
+            for q in QUALITY_ORDER])
+        y += 66
 
-        # Two columns: sound | control, then console screen | refresh rate
-        def pair(left, right):
-            nonlocal y, buttons
-            (l_title, l_key, l_items, l_colors, l_hint), \
-                (r_title, r_key, r_items, r_colors, r_hint) = left, right
-            heading(l_title, x, y)
-            heading(r_title, x + half + 20, y)
-            y += 34
-            buttons += self.segmented(page, l_key, (x, y, half, 48), l_items, mouse, held,
-                                      colors=l_colors)
-            buttons += self.segmented(page, r_key, (x + half + 20, y, half, 48), r_items,
-                                      mouse, held, colors=r_colors)
-            y += 54
-            y += max(hint(tr(l_hint), x, y, half), hint(tr(r_hint), x + half + 20, y, half)) + 14
-
-        pair(("Sound", "sound", [
-                (tr("Console"), lambda: self.set_sound("console"), self.sound == "console"),
-                (tr("PC"), lambda: self.set_sound("pc"), self.sound == "pc"),
-                (tr("Both"), lambda: self.set_sound("both"), self.sound == "both")], None,
-              {"console": "Sound stays on the console.", "pc": "Sound on the PC only.",
-               "both": "Sound on the PC and the console."}[self.sound]),
-             ("Control from the PC", "control", [
-                (tr("Off"), lambda: self.set_control(False), not self.control),
-                (tr("On"), lambda: self.set_control(True), self.control)], [MUTED, GOOD],
-              "Mouse = touch, right click = Back." if self.control
-              else "The PC only shows the picture."))
-        pair(("Console screen", "console", [
-                (screen_label("on"), lambda: self.set_console_screen("on"),
-                 self.console_screen == "on"),
-                (screen_label("dark"), lambda: self.set_console_screen("dark"),
-                 self.console_screen == "dark"),
-                (screen_label("off"), lambda: self.set_console_screen("off"),
-                 self.console_screen == "off")],
-              [CONSOLE_SCREEN_COLORS[m] for m in ("on", "dark", "off")],
-              CONSOLE_SCREEN_HINTS[self.console_screen]),
-             ("Console refresh rate", "refresh", [
-                ("60 Hz", lambda: self.set_refresh(60), self.refresh == 60),
-                ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120)],
-              [REFRESH_COLORS[60], REFRESH_COLORS[120]],
-              "Cooler: the console heats much less." if self.refresh == 60
-              else "Smoother, but the console heats more."))
+        # More settings: closed by default, with a one-line summary
+        y = self.draw_more(page, x, y, width, half, mouse, held, buttons)
 
         if self.companion_wanted() and not os.path.isfile(os.path.join(HERE, SERVER_JAR)):
-            y += hint(tr("thor-mirror-server.jar is missing: sound on the PC, control and "
-                         "the console screen options will not work."), x, y, width, BAD) + 10
+            for line in self.wrap(tr("thor-mirror-server.jar is missing: sound on the PC, "
+                                     "control and the console screen options will not work."),
+                                  self.small, width):
+                page.blit(self.small.render(line, True, BAD), (x, y))
+                y += 22
+            y += 8
 
         # The two big buttons: Start, and Connect without a cable
         y += 6
-        gap = 28
-        start_w = int((width - gap) * 0.62)
+        gap = 20
+        start_w = int((width - gap) * 0.64)
         start = Button((x, y, start_w, 72), tr("Start"), self.start_mirror, kind="hero",
-                       enabled=not self.busy, key="Start")
+                       enabled=not self.busy, key="Start", icon="play")
         pair = Button((x + start_w + gap, y, width - start_w - gap, 72),
                       tr("Without a cable"), self.open_pair, kind="hero2",
-                      enabled=not self.busy, key="Pair")
+                      enabled=not self.busy, key="Pair", icon="wifi")
         start.draw(page, self.title_font, mouse, self.anim, self.ripples, held)
         pair.draw(page, self.font, mouse, self.anim, self.ripples, held)
+        self.add_tip(start.rect, tr("Enter / Space"))
+        self.add_tip(pair.rect, tr("Pair the console over Wi-Fi with a 6-digit code (once)."))
         buttons += [start, pair]
-        y += 94
+        y += 90
 
-        small_items = [(tr("Show the screens"), self.list_screens_task, False),
-                       (tr("Open the folder"), self.open_folder, False),
-                       (tr("Help"), self.toggle_help, self.show_help),
-                       (tr("Report a bug"), lambda: open_url(ISSUES_URL), False)]
-        if not FROZEN and os.name == "nt":
-            small_items.append((tr("Build console part"), self.build_server_task, False))
-            small_items.append((tr("Build the .exe"), self.build_exe_task, False))
-        row = row_of_buttons(x, y, width, 44, small_items)
-        for button in row:
+        # Small buttons with icons at the bottom
+        small_items = [("screens", tr("Screens"), self.list_screens_task,
+                        tr("Show the console's screens and their sizes")),
+                       ("camera", tr("Captures"), self.open_captures,
+                        tr("Screenshots (F9) and videos (F10)")),
+                       ("folder", tr("Folder"), self.open_folder,
+                        tr("The program's folder: settings and thor_mirror.log")),
+                       ("help", tr("Help"), self.toggle_help, tr("Shortcuts and tips (H)")),
+                       ("bug", tr("Report a bug"), lambda: open_url(ISSUES_URL),
+                        tr("Opens GitHub. Attach thor_mirror.log"))]
+        gap = 8
+        # each button as wide as its text needs, the room left shared evenly
+        needs = [self.small.size(text)[0] + 50 for _, text, _, _ in small_items]
+        extra = max(0, (width - gap * (len(small_items) - 1) - sum(needs)) // len(small_items))
+        bx = x
+        for i, (icon_name, text, action, tip) in enumerate(small_items):
+            each = needs[i] + extra
+            if i == len(small_items) - 1:
+                each = x + width - bx
+            button = Button((bx, y, each, 40), text, action,
+                            selected=(action == self.toggle_help and self.show_help),
+                            kind="small", key=f"foot:{icon_name}", icon=icon_name)
             button.enabled = not self.busy
             button.draw(page, self.small, mouse, self.anim, self.ripples, held)
-        buttons += row
-        y += 54
+            self.add_tip(button.rect, tip)
+            buttons.append(button)
+            bx += each + gap
+        y += 50
 
         if self.busy:
             dots = "." * (1 + int(now * 2.5) % 3)
             page.blit(self.small.render(tr(self.busy).rstrip(".") + dots, True, ACCENT), (x, y))
             y += 30
         for line in self.info_lines:
-            page.blit(self.small.render(tr(line), True, TEXT), (x, y))
+            page.blit(self.small.render(tr(line), True, MUTED), (x, y))
             y += 26
 
         self.home_height = y + 10
-        crop = page.subsurface((0, 0, page_w, min(1400, self.home_height)))
+        crop = page.subsurface((0, 0, page_w, min(1600, self.home_height)))
         if scale < 0.999:
             crop = pygame.transform.smoothscale(crop, (int(page_w * scale),
                                                        int(crop.get_height() * scale)))
@@ -3104,6 +4623,189 @@ class Mirror:
             crop.set_alpha(int(255 * enter))
         self.window.blit(crop, (ox, oy))
         self.buttons = buttons
+        if not held and not self.show_help:
+            self.draw_tip(window_mouse, lambda r: pygame.Rect(
+                ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale))
+
+    def more_summary(self):
+        sound = tr({"console": "Console", "pc": "PC", "both": "Both"}[self.sound])
+        return "   ·   ".join([
+            f"{tr('Sound')}: {sound}",
+            f"{tr('Control')}: {tr('On' if self.control else 'Off')}",
+            f"{tr('Screen')}: {screen_label(self.console_screen)}",
+            f"{self.refresh} Hz"] + ([tr("Gamepad")] if self.pad_mode else []))
+
+    def toggle_more(self):
+        self.show_more = not self.show_more
+        self.save()
+
+    def draw_more(self, page, x, y, width, half, mouse, held, buttons):
+        """"More settings": a bar that opens (sound, control, console screen,
+        refresh rate). Closed, it only shows a one-line summary."""
+        bar = pygame.Rect(x, y, width, 46)
+        hover = self.anim.go(("hover", "more"), 1.0 if bar.collidepoint(mouse) else 0.0, 18)
+        level = self.anim.go("more", 1.0 if self.show_more else 0.0, 14)
+        round_rect(page, mix(PANEL, HOVER, 0.35 * hover), bar, border_radius=12)
+        blit_icon(page, "sliders", (x + 24, y + 23), 20, MUTED)
+        name = self.font.render(tr("More settings"), True, TEXT)
+        page.blit(name, (x + 44, y + 23 - name.get_height() // 2))
+        summary_alpha = int(255 * (1 - level))
+        if summary_alpha > 5:
+            room = width - name.get_width() - 110
+            text = self.more_summary()
+            while text and self.small.size(text)[0] > room:
+                text = text[:-2].rstrip() + "…" if not text.endswith("…") else text[:-2] + "…"
+            summary = self.small.render(text, True, MUTED)
+            summary.set_alpha(summary_alpha)
+            page.blit(summary, (bar.right - 46 - summary.get_width(),
+                                y + 23 - summary.get_height() // 2))
+        chevron = icon("chevron", 20, MUTED)
+        chevron = pygame.transform.rotate(chevron, 180 * level)
+        page.blit(chevron, chevron.get_rect(center=(bar.right - 24, y + 23)))
+        button = Button(bar, "", self.toggle_more, kind="ghost", key="more")
+        buttons.append(button)
+        self.ripple_on(page, bar, "more", 12)
+        y += 54
+        if level < 0.01:
+            return y + 4
+
+        # The settings, drawn on their own layer that unrolls
+        layer = pygame.Surface((width, 520), pygame.SRCALPHA)
+        local = (mouse[0] - x, mouse[1] - y)
+        inner = []
+        saved = len(self.tips)
+        yy = 4
+
+        def pair(left, right):
+            nonlocal yy
+            for (title, icon_name, key, items, colors, tips), lx in (
+                    (left, 0), (right, half + 20)):
+                blit_icon(layer, icon_name, (lx + 10, yy + 15), 19, MUTED)
+                layer.blit(self.font.render(tr(title), True, (200, 200, 212)), (lx + 28, yy))
+                inner.extend(self.segmented(layer, key, (lx, yy + 34, half, 46), items, local,
+                                            held, colors=colors, tips=tips))
+            yy += 94
+
+        pair(("Sound", "sound", "sound", [
+                (tr("Console"), lambda: self.set_sound("console"), self.sound == "console"),
+                (tr("PC"), lambda: self.set_sound("pc"), self.sound == "pc"),
+                (tr("Both"), lambda: self.set_sound("both"), self.sound == "both")], None,
+              [tr("Sound stays on the console."), tr("Sound on the PC only."),
+               tr("Sound on the PC and the console.")]),
+             ("Control from the PC", "pointer", "control", [
+                (tr("Off"), lambda: self.set_control(False), not self.control),
+                (tr("On"), lambda: self.set_control(True), self.control)], [MUTED, GOOD],
+              [tr("The PC only shows the picture."),
+               tr("Mouse = touch, right click = Back.")]))
+        pair(("Console screen", "moon", "console", [
+                (screen_label(m), (lambda m=m: self.set_console_screen(m)),
+                 self.console_screen == m) for m in ("on", "dark", "off")],
+              [CONSOLE_SCREEN_COLORS[m] for m in ("on", "dark", "off")],
+              [tr(CONSOLE_SCREEN_HINTS[m]) for m in ("on", "dark", "off")]),
+             ("Console refresh rate", "pulse", "refresh", [
+                ("60 Hz", lambda: self.set_refresh(60), self.refresh == 60),
+                ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120)],
+              [REFRESH_COLORS[60], REFRESH_COLORS[120]],
+              [tr("Cooler: the console heats much less."),
+               tr("Smoother, but the console heats more.")]))
+        # Keyboard: typing or gamepad, and its keys
+        blit_icon(layer, "gamepad", (10, yy + 15), 19, MUTED)
+        layer.blit(self.font.render(tr("Keyboard"), True, (200, 200, 212)), (28, yy))
+        inner.extend(self.segmented(layer, "padmode", (0, yy + 34, half, 46), [
+            (tr("Typing"), lambda: self.set_pad_mode(False), not self.pad_mode),
+            (tr("Gamepad"), lambda: self.set_pad_mode(True), self.pad_mode)], local, held,
+            colors=[ACCENT, GOOD], tips=[
+                tr("The keyboard types on the console (with control on)."),
+                tr("Keys press the console's gamepad buttons (F6). Turns control on.")]))
+        keys_button = Button((half + 20, yy + 34, half, 46), tr("Gamepad keys..."),
+                             self.open_pad_setup, kind="small", key="padkeys", icon="gamepad")
+        keys_button.draw(layer, self.small, local, self.anim, self.ripples, held)
+        self.add_tip(keys_button.rect, tr("Choose which key presses which button"))
+        inner.append(keys_button)
+        yy += 94
+        if not FROZEN and os.name == "nt":
+            dev = row_of_buttons(0, yy, width, 40, [
+                (tr("Build console part"), self.build_server_task, False),
+                (tr("Build the .exe"), self.build_exe_task, False)])
+            for b in dev:
+                b.kind = "small"
+                b.enabled = not self.busy
+                b.draw(layer, self.small, local, self.anim, self.ripples, held)
+            inner.extend(dev)
+            yy += 50
+        full = yy + 4
+        shown = int(full * ease(level))
+        if level < 0.999:
+            self.anim.moving = True
+        part = layer.subsurface((0, 0, width, max(1, shown))).copy()
+        part.set_alpha(int(255 * level))
+        page.blit(part, (x, y))
+        if level > 0.5:
+            for b in inner:
+                b.rect.move_ip(x, y)
+            buttons.extend(inner)
+            self.tips[saved:] = [(r.move(x, y), t) for r, t in self.tips[saved:]]
+        else:
+            del self.tips[saved:]
+        return y + shown + 6
+
+    def ripple_on(self, page, rect, key, radius):
+        now = time.monotonic()
+        for rkey, pos, start in self.ripples:
+            if rkey != key:
+                continue
+            progress = (now - start) / 0.45
+            if 0 <= progress < 1:
+                layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+                aa_circle(layer, (255, 255, 255, int(50 * (1 - progress))),
+                                   (pos[0] - rect.x, pos[1] - rect.y),
+                                   int(rect.w * (0.1 + 0.9 * ease(progress))))
+                mask = pygame.Surface(rect.size, pygame.SRCALPHA)
+                round_rect(mask, (255, 255, 255, 255), mask.get_rect(),
+                                 border_radius=radius)
+                layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+                page.blit(layer, rect.topleft)
+                self.anim.moving = True
+
+    def draw_update_pill(self, page, left, y, right, mouse, held):
+        """New version on GitHub: a green pill, with Update (installed copy:
+        download and install by itself) or Download (opens the page)."""
+        version_new = self.update[0]
+        upd = self.updater
+        if upd and upd.state == "downloading":
+            text = tr("Downloading {v}... {p}%").format(v=version_new, p=int(upd.progress * 100))
+        elif upd and upd.state == "failed":
+            text = tr("Update failed")
+        elif upd and upd.state in ("ready", "installing"):
+            text = tr("Installing {v}...").format(v=version_new)
+        else:
+            text = tr("Version {v}").format(v=version_new)
+        label = self.small.render(text, True, GOOD)
+        busy = upd is not None and upd.state in ("downloading", "ready", "installing")
+        can_install = installed_copy() and bool(self.update[2])
+        action_text = tr("Update") if can_install else tr("Download")
+        button_w = self.small.size(action_text)[0] + 52
+        w = min(right - left, label.get_width() + (60 if busy else 66 + button_w))
+        rect = pygame.Rect(right - w, y, w, 42)
+        round_rect(page, (26, 50, 34), rect, border_radius=21)
+        round_rect(page, mix((26, 50, 34), GOOD, 0.6), rect, width=1, border_radius=21)
+        blit_icon(page, "update", (rect.x + 22, rect.centery), 18, GOOD)
+        page.blit(label, (rect.x + 40, rect.centery - label.get_height() // 2))
+        if upd and upd.state == "downloading":
+            bar = pygame.Rect(rect.x + 16, rect.bottom - 7, rect.w - 32, 3)
+            round_rect(page, (40, 70, 50), bar, border_radius=2)
+            round_rect(page, GOOD, (bar.x, bar.y, int(bar.w * upd.progress), 3),
+                             border_radius=2)
+            self.anim.moving = True
+        self.add_tip(rect, upd.error if (upd and upd.state == "failed" and upd.error)
+                     else tr("New version {v} available").format(v=version_new))
+        if busy:
+            return []
+        button = Button((rect.right - button_w - 6, y + 5, button_w, 32), action_text,
+                        self.start_update if can_install else (lambda: open_url(self.update[1])),
+                        kind="go", key="update", icon="download")
+        button.draw(page, self.small, mouse, self.anim, self.ripples, held)
+        return [button]
 
     # -- connect without a cable (wireless debugging) ---------------------
 
@@ -3249,7 +4951,7 @@ class Mirror:
                     "then tap it to open it. Same Wi-Fi as this PC."),
                  tr("Tap Pair device with pairing code, and type the 6-digit code here.")]
         for i, step in enumerate(steps):
-            pygame.draw.circle(self.window, ACCENT, (x + 15, y + 14), 15)
+            aa_circle(self.window, ACCENT, (x + 15, y + 14), 15)
             number = self.font.render(str(i + 1), True, ACCENT_TEXT)
             self.window.blit(number, number.get_rect(center=(x + 15, y + 14)))
             for line in self.wrap(step, self.font, main_w - 50):
@@ -3264,8 +4966,8 @@ class Mirror:
         for i in range(6):
             box = pygame.Rect(x + i * (box_w + 12), y, box_w, 80)
             focus = self.pair_focus == "code" and i == min(len(code), 5)
-            pygame.draw.rect(self.window, (38, 38, 48), box, border_radius=12)
-            pygame.draw.rect(self.window, ACCENT if focus else (74, 74, 90), box,
+            round_rect(self.window, (38, 38, 48), box, border_radius=12)
+            round_rect(self.window, ACCENT if focus else (74, 74, 90), box,
                              width=3 if focus else 2, border_radius=12)
             if i < len(code):
                 digit = self.title_font.render(code[i], True, TEXT)
@@ -3281,7 +4983,7 @@ class Mirror:
             dot, text = GOOD, tr("Console found on the network ({a}).").format(a=self.pair_found)
         else:
             dot, text = MUTED, tr("Looking for the console's pairing screen on the network...")
-        pygame.draw.circle(self.window, dot, (x + 8, y + 13), 7)
+        aa_circle(self.window, dot, (x + 8, y + 13), 7)
         for line in self.wrap(text, self.small, main_w - 30):
             self.window.blit(self.small.render(line, True, dot if self.pair_found else MUTED),
                              (x + 24, y + 1))
@@ -3295,8 +4997,8 @@ class Mirror:
         self.window.blit(self.small.render(label, True, ACCENT if need_address else MUTED), (x, y))
         y += 28
         addr_box = pygame.Rect(x, y, min(340, main_w), 48)
-        pygame.draw.rect(self.window, (38, 38, 48), addr_box, border_radius=10)
-        pygame.draw.rect(self.window, ACCENT if self.pair_focus == "addr" else (74, 74, 90),
+        round_rect(self.window, (38, 38, 48), addr_box, border_radius=10)
+        round_rect(self.window, ACCENT if self.pair_focus == "addr" else (74, 74, 90),
                          addr_box, width=2, border_radius=10)
         addr = self.pair_fields["addr"]
         cursor = "|" if self.pair_focus == "addr" and int(now * 2) % 2 == 0 else ""
@@ -3325,7 +5027,7 @@ class Mirror:
             text = tr(pairer.status)
             if pairer.state in ("waiting", "pairing", "connecting"):
                 text = text.rstrip(".") + "." * (1 + int(now * 2.5) % 3)
-            pygame.draw.circle(self.window, color, (x + 9, y + 15), 8)
+            aa_circle(self.window, color, (x + 9, y + 15), 8)
             for line in self.wrap(text, self.font, width - 30):
                 self.window.blit(self.font.render(line, True, color), (x + 28, y))
                 y += 32
@@ -3349,7 +5051,7 @@ class Mirror:
         if self.show_qr:
             image = self.qr_surface(260)
             qr_rect = image.get_rect(topleft=(x + width - 275, top + 122))
-            pygame.draw.rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
+            round_rect(self.window, PANEL, qr_rect.inflate(16, 16), border_radius=12)
             self.window.blit(image, qr_rect)
             caption = self.small.render(tr("Pair device with QR code"), True, MUTED)
             self.window.blit(caption, caption.get_rect(midtop=(qr_rect.centerx,
@@ -3461,36 +5163,41 @@ class Mirror:
         a colour dot for the colour code, on two rows if the window is narrow."""
         win_w = self.window.get_width()
         # (text, action, selected, dot, key)
+        # Only what is used while playing; the rest is in the "More" list.
+        screen_text = tr({"main": "Main screen", "bottom": "Bottom screen",
+                          "both": "Both screens"}.get(self.screen_choice, "Main screen"))
         items = [(tr("Menu"), self.go_home, False, None, "t:menu"),
-                 (tr({"main": "Main screen", "bottom": "Bottom screen",
-                      "both": "Both screens"}.get(self.screen_choice, "Main screen")),
-                  "screen", False, None, "t:screen")]
-        if self.screen_choice == "both":
-            items.append((tr({"stacked": "Stacked", "side": "Side by side",
-                              "thor": "Thor view"}[self.layout]),
-                          "layout", False, None, "t:layout"))
-            if self.layout == "thor":
-                items.append((tr("Set up buttons"), self.start_teach, bool(self.teach),
-                              None, "t:teach"))
-        items += [(tr(QUALITIES[self.quality][0]), "quality", False,
-                   QUALITY_COLORS[self.quality], "t:quality"),
-                  (f"{self.refresh} Hz", "refresh", False,
-                   REFRESH_COLORS[self.refresh], "t:hz"),
-                  (f"{tr('Sound')}: {tr({'console': 'Console', 'pc': 'PC', 'both': 'Both'}[self.sound])}",
-                   "sound", False, None, "t:sound"),
-                  (f"{tr('Control')}: {tr('On' if self.control else 'Off')}",
-                   "control", False,
-                   GOOD if self.control else None, "t:control"),
-                  (f"{tr('Screen')}: {screen_label(self.console_screen)}",
-                   "console", False,
-                   CONSOLE_SCREEN_COLORS[self.console_screen] if self.console_screen != "on"
-                   else None, "t:console"),
-                  (tr("Window") if self.fullscreen else tr("Full screen"),
-                   self.toggle_fullscreen, False, None, "t:full")]
+                 (screen_text, "screen", False, None, "t:screen"),
+                 (tr(QUALITIES[self.quality][0]), "quality", False,
+                  QUALITY_COLORS[self.quality], "t:quality"),
+                 (tr("Gamepad") if self.pad_mode else tr("Keyboard"), "pad", False,
+                  GOOD if self.pad_mode else None, "t:pad"),
+                 (tr("Apps"), self.open_apps, self.apps_open, None, "t:apps"),
+                 (tr("More"), "more", False, None, "t:more"),
+                 ("", self.take_screenshot, False, None, "t:shot")]
+        if self.is_recording():
+            seconds = int(time.monotonic() - self.record_since)
+            items.append((f"{seconds // 60}:{seconds % 60:02d}", self.toggle_recording, False,
+                          BAD, "t:rec"))
+        else:
+            items.append(("", self.toggle_recording, False, BAD, "t:rec"))
+        items.append(("", self.toggle_fullscreen, False, None, "t:full"))
+        icons = {"t:menu": "menu", "t:full": "fullscreen", "t:shot": "camera",
+                 "t:pad": "gamepad", "t:apps": "grid", "t:more": "sliders",
+                 "t:rec": "stop" if self.is_recording() else "record"}
+        tips = {"t:shot": tr("Screenshot (F9)"),
+                "t:rec": tr("Stop the video (F10)") if self.is_recording()
+                else tr("Record a video (F10)"),
+                "t:full": (tr("Window") if self.fullscreen else tr("Full screen")) + " (F11)",
+                "t:menu": "Esc", "t:more": tr("Refresh rate, sound, control, console screen..."),
+                "t:pad": tr("Play with the keyboard as a gamepad (F6)"),
+                "t:apps": tr("Open a game or an app of the console (F8)")}
         gap, height = 8, 40
-        widths = [max(96, self.small.size(text)[0] + (38 if dot else 26))
+        widths = [(48 if not text else
+                   max(96, self.small.size(text)[0] + (38 if dot else 26)
+                       + (26 if key in icons else 0)))
                   + (14 if isinstance(action, str) else 0)
-                  for text, action, _, dot, _ in items]
+                  for text, action, _, dot, key in items]
         rows, row, used = [], [], 0
         for item, w in zip(items, widths):
             if row and used + gap + w > win_w - 20:
@@ -3509,7 +5216,8 @@ class Mirror:
                 if menu:                  # opens a list to choose directly
                     action = (lambda m=menu: self.toggle_dropdown(m))
                     selected = self.dropdown is not None and self.dropdown[0] == menu
-                button = Button((x, y, w, height), text, action, selected, dot=dot, key=key)
+                button = Button((x, y, w, height), text, action, selected, dot=dot, key=key,
+                                icon=icons.get(key), tip=tips.get(key))
                 button.menu = menu
                 buttons.append(button)
                 x += w + gap
@@ -3522,9 +5230,37 @@ class Mirror:
     def dropdown_items(self, menu):
         """[(label, action, chosen, colour dot)] for one toolbar list."""
         if menu == "screen":
-            return [(tr(name), (lambda c=c: self.show_screens(c)), self.screen_choice == c, None)
-                    for c, name in (("main", "Main screen"), ("bottom", "Bottom screen"),
-                                    ("both", "Both screens"))]
+            items = [(tr(name), (lambda c=c: self.show_screens(c)), self.screen_choice == c,
+                      None)
+                     for c, name in (("main", "Main screen"), ("bottom", "Bottom screen"),
+                                     ("both", "Both screens"))]
+            if self.screen_choice == "both":
+                items.append((tr("Layout"), None, False, None))
+                items += [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
+                          for c, name in (("stacked", "Stacked"), ("side", "Side by side"),
+                                          ("thor", "Thor view"))]
+                if self.layout == "thor":
+                    items.append((tr("Set up buttons"), self.start_teach, False, None))
+            return items
+        if menu == "more":
+            sound = {"console": "Console", "pc": "PC", "both": "Both"}
+            items = [(tr("Sound"), None, False, None)]
+            items += [(tr(sound[c]), (lambda c=c: self.set_sound(c)), self.sound == c, None)
+                      for c in ("console", "pc", "both")]
+            items.append((tr("Control from the PC"), None, False, None))
+            items += [(tr("Off"), lambda: self.set_control(False), not self.control, None),
+                      (tr("On"), lambda: self.set_control(True), self.control, GOOD)]
+            items.append((tr("Console screen"), None, False, None))
+            items += [(screen_label(m), (lambda m=m: self.set_console_screen(m)),
+                       self.console_screen == m,
+                       CONSOLE_SCREEN_COLORS[m] if m != "on" else None)
+                      for m in ("on", "dark", "off")]
+            items.append((tr("Console refresh rate"), None, False, None))
+            items += [("60 Hz", lambda: self.set_refresh(60), self.refresh == 60,
+                       REFRESH_COLORS[60]),
+                      ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120,
+                       REFRESH_COLORS[120])]
+            return items
         if menu == "layout":
             return [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
                     for c, name in (("stacked", "Stacked"), ("side", "Side by side"),
@@ -3547,6 +5283,12 @@ class Mirror:
         if menu == "control":
             return [(tr("Off"), lambda: self.set_control(False), not self.control, None),
                     (tr("On"), lambda: self.set_control(True), self.control, GOOD)]
+        if menu == "pad":
+            return [(tr("Keyboard: typing"), lambda: self.set_pad_mode(False),
+                     not self.pad_mode, None),
+                    (tr("Keyboard: gamepad"), lambda: self.set_pad_mode(True),
+                     self.pad_mode, GOOD),
+                    (tr("Gamepad keys..."), self.open_pad_setup, False, None)]
         if menu == "console":
             return [(screen_label(m), (lambda m=m: self.set_console_screen(m)),
                      self.console_screen == m,
@@ -3571,38 +5313,55 @@ class Mirror:
             self.dropdown = None
             return []
         items = self.dropdown_items(menu)
-        item_h = 40
-        width = max(anchor.rect.w, max(self.small.size(t)[0] for t, _, _, _ in items) + 96)
-        x = min(max(8, anchor.rect.x), self.window.get_width() - width - 8)
+        item_h = 38 if len(items) > 8 else 40
+        col_w = max(self.small.size(t)[0] for t, _, _, _ in items) + 96
         y = anchor.rect.bottom + 6
+        # Too tall for the window: two columns, cut at a heading
+        places = [(0, i) for i in range(len(items))]
+        columns = 1
+        if y + 8 + item_h * len(items) > self.window.get_height() - 8:
+            heads = [i for i, it in enumerate(items) if it[1] is None and i > 0]
+            if heads:
+                cut = min(heads, key=lambda i: abs(i - len(items) / 2))
+                places = [(0, i) if i < cut else (1, i - cut) for i in range(len(items))]
+                columns = 2
+        rows = max(r for _, r in places) + 1
+        width = max(anchor.rect.w, col_w * columns)
+        col_w = width // columns
+        x = min(max(8, anchor.rect.x), self.window.get_width() - width - 8)
         opening = ease(min(1.0, (time.monotonic() - since) / 0.16))
         if opening < 1:
             self.anim.moving = True
-        height = 8 + item_h * len(items)
+        height = 8 + item_h * rows
         # Drawn straight on the window with solid colours: nothing of the
         # picture shows through, whatever is under the mouse.
         win = self.window
         clip = win.get_clip()
         win.set_clip(pygame.Rect(x - 4, y - 4, width + 8, int((height + 8) * opening)))
         shadow = pygame.Surface((width + 16, height + 16), pygame.SRCALPHA)
-        pygame.draw.rect(shadow, (0, 0, 0, 120), shadow.get_rect(), border_radius=16)
+        round_rect(shadow, (0, 0, 0, 120), shadow.get_rect(), border_radius=16)
         win.blit(shadow, (x - 8, y - 4))
         panel_rect = pygame.Rect(x, y, width, height)
-        pygame.draw.rect(win, (26, 26, 33), panel_rect, border_radius=12)
-        pygame.draw.rect(win, (78, 78, 94), panel_rect, width=1, border_radius=12)
+        round_rect(win, (26, 26, 33), panel_rect, border_radius=12)
+        round_rect(win, (78, 78, 94), panel_rect, width=1, border_radius=12)
         buttons = []
         for i, (text, action, chosen, dot) in enumerate(items):
-            row = pygame.Rect(x + 4, y + 4 + i * item_h, width - 8, item_h)
+            col, r = places[i]
+            row = pygame.Rect(x + 4 + col * col_w, y + 4 + r * item_h, col_w - 8, item_h)
+            if action is None:                       # a small heading
+                label = self.small.render(text.upper() if LANG == "en" else text, True, MUTED)
+                win.blit(label, (row.x + 12, row.bottom - label.get_height() - 4))
+                continue
             hover = self.anim.go(("dd", menu, i), 1.0 if row.collidepoint(mouse) else 0.0, 20)
             base = (26, 26, 33)
             if chosen:
                 base = mix(base, ACCENT, 0.22)
             fill = mix(base, (255, 255, 255), 0.10 * hover + (0.05 if held and hover > 0.5 else 0))
             if chosen or hover > 0.01:
-                pygame.draw.rect(win, fill, row, border_radius=9)
+                round_rect(win, fill, row, border_radius=9)
             left = row.x + 14
             if dot:
-                pygame.draw.circle(win, dot, (left + 6, row.centery), 6)
+                aa_circle(win, dot, (left + 6, row.centery), 6)
             label = self.small.render(text, True, ACCENT if chosen else TEXT)
             win.blit(label, (left + 22, row.centery - label.get_height() // 2))
             if chosen:                               # a check mark
@@ -3646,8 +5405,16 @@ class Mirror:
             self.draw_loading(win_w, win_h)
         else:
             self.draw_screens()
+        flash = (time.monotonic() - self.flash_since) / 0.35
+        if flash < 1:                       # screenshot: a short white flash
+            veil = pygame.Surface((win_w, win_h))
+            veil.fill((255, 255, 255))
+            veil.set_alpha(int(150 * (1 - ease(flash))))
+            self.window.blit(veil, (0, 0))
+            self.anim.moving = True
         self.draw_indicator(win_w, win_h)
         self.buttons = []
+        self.tips = []
         level = self.anim.go("toolbar", 1.0 if self.toolbar_shown else 0.0, 16)
         if level > 0.01:
             bar_h = getattr(self, "toolbar_height", 58)
@@ -3663,6 +5430,9 @@ class Mirror:
             if self.toolbar_shown:
                 # the open list first: it lies over the picture and the toolbar
                 self.buttons = listed + buttons
+                if not self.dropdown and not held:
+                    self.tips = [(b.rect, b.tip) for b in buttons if b.tip]
+                    self.draw_tip(mouse)
         else:
             self.dropdown = None
 
@@ -3684,7 +5454,7 @@ class Mirror:
             body = pygame.Rect(int(left - pad), int(top - pad), int(right - left + 2 * pad),
                                int(bottom - top + 2 * pad))
             layer = pygame.Surface(body.size, pygame.SRCALPHA)
-            pygame.draw.rect(layer, (34, 34, 40, int(255 * frame_level)), layer.get_rect(),
+            round_rect(layer, (34, 34, 40, int(255 * frame_level)), layer.get_rect(),
                              border_radius=pad * 2)
             self.window.blit(layer, body.topleft)
         now = time.monotonic()
@@ -3699,7 +5469,7 @@ class Mirror:
                 layer.fill((30, 30, 37, int(255 * alpha)))
                 bar_w = max(40, rect.w // 4)
                 bx = int((rect.w - bar_w) * (0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(now * 160).x))
-                pygame.draw.rect(layer, (*ACCENT, int(160 * alpha * (0.6 + 0.4 * pulse))),
+                round_rect(layer, (*ACCENT, int(160 * alpha * (0.6 + 0.4 * pulse))),
                                  (bx, rect.h // 2 - 2, bar_w, 4), border_radius=2)
                 self.window.blit(layer, rect.topleft)
                 self.anim.moving = True
@@ -3750,9 +5520,9 @@ class Mirror:
                  "prepare": "Preparing the console...",
                  "picture": "Waiting for the first picture..."}.get(self.stage, "Starting...")
         self.text_center(tr(title), y - 34, self.font, TEXT)
-        pygame.draw.rect(self.window, (40, 40, 50), (x, y, width, 10), border_radius=5)
+        round_rect(self.window, (40, 40, 50), (x, y, width, 10), border_radius=5)
         fill = max(10, int(width * progress))
-        pygame.draw.rect(self.window, ACCENT, (x, y, fill, 10), border_radius=5)
+        round_rect(self.window, ACCENT, (x, y, fill, 10), border_radius=5)
         # a light that runs along the filled part
         shine_x = x + int((now * 0.8 % 1.0) * (fill + 60)) - 30
         shine = pygame.Surface((60, 10), pygame.SRCALPHA)
@@ -3775,7 +5545,7 @@ class Mirror:
                 color, radius = mix(ACCENT, (255, 230, 170), pulse * 0.5), 6 + int(pulse * 2)
             else:
                 color, radius = (70, 70, 84), 5
-            pygame.draw.circle(self.window, color, (cx, cy), radius)
+            aa_circle(self.window, color, (cx, cy), radius)
             label = self.small.render(tr(text), True, TEXT if i <= index else MUTED)
             self.window.blit(label, label.get_rect(center=(cx, cy + 24)))
         link = {"usb": "over USB", "wifi": "over Wi-Fi"}.get(self.mode)
@@ -3808,7 +5578,11 @@ class Mirror:
                 dot, link = WIFI, "Wi-Fi"
             else:
                 dot, link = (120, 120, 135), "..."
-            parts = [(link, dot),
+            parts = []
+            if self.is_recording():
+                seconds = int(now - self.record_since)
+                parts.append((f"REC {seconds // 60}:{seconds % 60:02d}", BAD))
+            parts += [(link, dot),
                      (tr(QUALITIES[self.quality][0]), QUALITY_COLORS[self.quality]),
                      (f"{self.refresh} Hz", REFRESH_COLORS[self.refresh])]
             if self.mode and not switching:
@@ -3831,14 +5605,14 @@ class Mirror:
             w = text_w + 22 + extra
             y -= h
             pill = pygame.Surface((w, h), pygame.SRCALPHA)
-            pygame.draw.rect(pill, (10, 10, 14, int(200 * level)), pill.get_rect(),
+            round_rect(pill, (10, 10, 14, int(200 * level)), pill.get_rect(),
                              border_radius=h // 2)
             if dot:
-                pygame.draw.circle(pill, (*dot, int(255 * level)), (15, h // 2), 6)
+                aa_circle(pill, (*dot, int(255 * level)), (15, h // 2), 6)
             at = 11 + extra
             for i, surf in enumerate(surfs):
                 if i:
-                    pygame.draw.circle(pill, (90, 90, 100, int(255 * level)),
+                    aa_circle(pill, (90, 90, 100, int(255 * level)),
                                        (at - gap // 2, h // 2), 2)
                 surf.set_alpha(int(255 * level))
                 pill.blit(surf, (at, 5))
@@ -3871,6 +5645,10 @@ class Mirror:
             self.dirty = True
         if self.animating:
             self.dirty = True
+        if self.state == "mirror" and self.views and self.is_recording() \
+                and int(now) != getattr(self, "rec_tick", None):
+            self.rec_tick = int(now)        # the recording clock
+            self.dirty = True
         if not self.dirty:
             return
         self.dirty = False
@@ -3888,6 +5666,12 @@ class Mirror:
                 self.draw_indicator(win_w, win_h)
         else:
             self.draw_mirror(mouse)
+        if self.apps_open and self.state == "mirror":
+            self.draw_apps(mouse)
+        elif self.apps_open:
+            self.apps_open = False
+        if self.pad_setup:
+            self.draw_pad_setup(mouse)
         if self.show_help:
             self.draw_help(win_w, win_h)
         fade = (now - self.fade_since) / 0.3
@@ -4075,11 +5859,11 @@ class Mirror:
             pulse = (time.monotonic() * 1.6) % 1.0
             radius = int(base_r * (1.4 + 0.8 * pulse))
             ring = pygame.Surface((radius * 2 + 6, radius * 2 + 6), pygame.SRCALPHA)
-            pygame.draw.circle(ring, (*ACCENT, int(230 * (1 - pulse))), (radius + 3, radius + 3),
+            aa_circle(ring, (*ACCENT, int(230 * (1 - pulse))), (radius + 3, radius + 3),
                                radius, max(2, int(3 * s + 1)))
             at = (int(ox + x * s), int(oy + y * s))
             self.window.blit(ring, ring.get_rect(center=at))
-            pygame.draw.circle(self.window, ACCENT, at, int(base_r * 1.3), max(2, int(2 * s + 1)))
+            aa_circle(self.window, ACCENT, at, int(base_r * 1.3), max(2, int(2 * s + 1)))
         step = teach["step"] + 1
         win_w, win_h = self.window.get_size()
         self.text_box(tr("Set up buttons {step}/{total}: press {where} on the console").format(
@@ -4113,11 +5897,11 @@ class Mirror:
         radius = max(6, int(g["pad"] * s * 1.6))
         hinge = pygame.Rect(int(ox + g["W"] * 0.06 * s), int(oy + (g["top"][3] - g["pad"]) * s),
                             int(g["W"] * 0.88 * s), int((g["bottom_y"] - g["top"][3] + 2 * g["pad"]) * s))
-        pygame.draw.rect(self.window, (22, 22, 27), hinge, border_radius=max(3, radius // 3))
+        round_rect(self.window, (22, 22, 27), hinge, border_radius=max(3, radius // 3))
         for box in (g["top"], g["bottom"]):
             body = rect(box)
-            pygame.draw.rect(self.window, (34, 34, 41), body, border_radius=radius)
-            pygame.draw.rect(self.window, (52, 52, 62), body, width=max(1, int(2 * s)),
+            round_rect(self.window, (34, 34, 41), body, border_radius=radius)
+            round_rect(self.window, (52, 52, 62), body, width=max(1, int(2 * s)),
                              border_radius=radius)
 
     def draw_thor_controls(self):
@@ -4161,8 +5945,8 @@ class Mirror:
                 dim = tuple(int(c * 0.45) for c in colour)
                 bright = tuple(min(255, int(c * 1.15 + 30)) for c in colour)
                 r = max(4, int(size * s * (0.92 if pressed.get(name) else 1.0)))
-                pygame.draw.circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(3 * s))), r)
-                pygame.draw.circle(self.window, mix(dim, level, bright), center, r)
+                aa_circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(3 * s))), r)
+                aa_circle(self.window, mix(dim, level, bright), center, r)
                 surf = self.pad_font(size * s * 1.05).render(
                     letter, True, mix((235, 235, 240), level, (20, 20, 24)))
                 self.window.blit(surf, surf.get_rect(center=center))
@@ -4173,14 +5957,14 @@ class Mirror:
                 click = glow("l3" if name == "lstick" else "r3")
                 # light ring around the stick, like the Thor's
                 ring = max(2, int(r * 0.10))
-                pygame.draw.circle(self.window, mix((70, 40, 30), max(moved, click, 0.25)),
+                aa_circle(self.window, mix((70, 40, 30), max(moved, click, 0.25)),
                                    center, r + ring, ring)
-                pygame.draw.circle(self.window, (26, 26, 32), center, r)
+                aa_circle(self.window, (26, 26, 32), center, r)
                 knob = (int(center[0] + stick[0] * r * 0.42), int(center[1] + stick[1] * r * 0.42))
                 level = max(click, moved * 0.5)
-                pygame.draw.circle(self.window, (18, 18, 22), (knob[0], knob[1] + max(1, int(3 * s))), int(r * 0.6))
-                pygame.draw.circle(self.window, mix((66, 66, 78), level), knob, int(r * 0.6))
-                pygame.draw.circle(self.window, mix((86, 86, 100), level), knob, int(r * 0.42), max(1, int(2 * s)))
+                aa_circle(self.window, (18, 18, 22), (knob[0], knob[1] + max(1, int(3 * s))), int(r * 0.6))
+                aa_circle(self.window, mix((66, 66, 78), level), knob, int(r * 0.6))
+                aa_circle(self.window, mix((86, 86, 100), level), knob, int(r * 0.42), max(1, int(2 * s)))
             elif kind == "dpad":
                 r = size * s
                 arm_w, arm_l = r * 0.6, r * 0.98
@@ -4194,7 +5978,7 @@ class Mirror:
                         "right": (cx + arm_w / 2, cy - arm_w / 2, arm_l - arm_w / 2, arm_w)}
                 for arm, (ax, ay, aw, ah) in arms.items():
                     box = pygame.Rect(int(ax), int(ay), int(aw) + 1, int(ah) + 1)
-                    pygame.draw.rect(self.window, mix(base, glow(arm)), box,
+                    round_rect(self.window, mix(base, glow(arm)), box,
                                      border_radius=max(2, int(r * 0.12)))
             elif kind in ("shoulder", "trigger", "menu"):
                 w, h = size
@@ -4203,14 +5987,14 @@ class Mirror:
                 level = glow(name)
                 rounded = max(3, box.height // 2)
                 shade = (40, 40, 49) if kind == "trigger" else base
-                pygame.draw.rect(self.window, mix(shade, level), box, border_radius=rounded)
+                round_rect(self.window, mix(shade, level), box, border_radius=rounded)
                 amount = triggers.get(name, 0.0) if kind == "trigger" else 0.0
                 if amount > 0.02 and level < 1.0:
                     fill = box.copy()
                     fill.width = max(rounded * 2, int(box.width * amount))
                     if name == "r2":
                         fill.right = box.right
-                    pygame.draw.rect(self.window, mix(shade, 0.35 + amount * 0.65), fill,
+                    round_rect(self.window, mix(shade, 0.35 + amount * 0.65), fill,
                                      border_radius=rounded)
                 if kind == "trigger":       # the label sits on the part above L1/R1
                     label_at = (center[0], box.y + int(box.height * 0.3))
@@ -4220,8 +6004,8 @@ class Mirror:
             elif kind == "small":
                 r = max(3, int(size * s))
                 level = glow(name)
-                pygame.draw.circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(2 * s))), r)
-                pygame.draw.circle(self.window, mix(base, level), center, r)
+                aa_circle(self.window, (18, 18, 22), (center[0], center[1] + max(1, int(2 * s))), r)
+                aa_circle(self.window, mix(base, level), center, r)
 
         # Ripples: a gold ring that grows and fades from each press
         for name, start in ripples:
@@ -4241,7 +6025,7 @@ class Mirror:
                 continue
             colour = FACE_BUTTONS[name][1] if name in FACE_BUTTONS else ACCENT
             ring = pygame.Surface((radius * 2 + 4, radius * 2 + 4), pygame.SRCALPHA)
-            pygame.draw.circle(ring, (*colour, alpha), (radius + 2, radius + 2), radius,
+            aa_circle(ring, (*colour, alpha), (radius + 2, radius + 2), radius,
                                max(2, int(4 * s * (1 - progress) + 1)))
             self.window.blit(ring, ring.get_rect(center=pt(x, y)))
         self.draw_teach(controls, g, s, ox, oy)
@@ -4356,6 +6140,14 @@ class Mirror:
         return 1 if names == ["bottom"] else 0
 
     def mouse_down(self, event):
+        if self.apps_open and event.button == 1 and not self.pad_setup \
+                and self.apps_header.collidepoint(event.pos):
+            self.apps_drag = (event.pos[0] - self.apps_pos[0], event.pos[1] - self.apps_pos[1])
+            return
+        if self.apps_open or self.pad_setup:
+            if event.button == 1:
+                self.click(event.pos)
+            return
         if self.dropdown and event.button == 1:
             self.click(event.pos)           # the list takes the click
             return
@@ -4377,6 +6169,10 @@ class Mirror:
             self.click(event.pos)
 
     def mouse_move(self, event):
+        if self.apps_drag is not None:
+            self.apps_pos = (event.pos[0] - self.apps_drag[0], event.pos[1] - self.apps_drag[1])
+            self.dirty = True
+            return
         if self.pressed and self.controlling():
             index, (w, h, x, y) = self.pressed
             fx = min(1.0, max(0.0, (event.pos[0] - x) / w))
@@ -4384,6 +6180,9 @@ class Mirror:
             self.companion.touch(2, index, fx, fy)
 
     def mouse_up(self, event):
+        if self.apps_drag is not None and event.button == 1:
+            self.apps_drag = None
+            return
         if event.button == 1 and self.pressed:
             index, (w, h, x, y) = self.pressed
             self.pressed = None
@@ -4398,7 +6197,7 @@ class Mirror:
             self.show_help = False
             self.dirty = True
             return
-        if self.state == "home":
+        if self.state == "home" and not self.pad_setup:
             scale, ox, oy = self.home_map
             pos = ((pos[0] - ox) / scale, (pos[1] - oy) / scale)
         for button in self.buttons:
@@ -4445,6 +6244,15 @@ class Mirror:
             elif event.type == pygame.MOUSEBUTTONUP:
                 self.mouse_up(event)
                 self.dirty = True
+            elif event.type == pygame.KEYDOWN and self.pad_setup:
+                self.pad_setup_key(event)
+            elif event.type == pygame.KEYDOWN and self.apps_open:
+                self.apps_key(event)
+            elif event.type == pygame.MOUSEWHEEL and self.apps_open:
+                self.apps_scroll -= event.y * 90
+                self.dirty = True
+            elif event.type == pygame.WINDOWFOCUSLOST:
+                self.pad_release_all()      # keys let go outside the window
             elif event.type == pygame.KEYDOWN and self.state == "pair":
                 self.pair_key(event)
             elif event.type == pygame.KEYDOWN and self.teach:
@@ -4470,8 +6278,33 @@ class Mirror:
             if action == 0:
                 self.paste_from_pc()
             return True
-        if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE):
+        if self.pad_mode and self.state == "mirror" and not self.controlling() \
+                and event.scancode in self.pad_by_scan():
+            if action == 0:
+                self.toast("Gamepad: waiting for the control of the console...")
+                if self.pad_logged < 8:
+                    self.pad_logged += 1
+                    companion = self.companion
+                    log(f"Gamepad: no control yet (control={self.control}, companion="
+                        f"{'yes' if companion else 'no'}, socket="
+                        f"{'yes' if companion and companion.has_control() else 'no'})")
+            return True
+        if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE, pygame.K_F6,
+                                                    pygame.K_F8, pygame.K_F9, pygame.K_F10):
             return False
+        if self.pad_mode:
+            name = self.pad_by_scan().get(event.scancode)
+            if name:
+                if self.pad_logged < 8:
+                    self.pad_logged += 1
+                    log(f"Gamepad: key {pygame.key.name(event.key)} (scancode "
+                        f"{event.scancode}) -> {name} {'down' if action == 0 else 'up'}")
+                self.pad_press(name, action == 0)
+                return True
+            if action == 0 and self.pad_logged < 8:
+                self.pad_logged += 1
+                log(f"Gamepad: key {pygame.key.name(event.key)} (scancode {event.scancode}) "
+                    "is not a gamepad key")
         code = ANDROID_KEYS.get(event.key)
         if code is None:
             return action == 0 and event.key not in (pygame.K_h, pygame.K_F1)
@@ -4516,6 +6349,14 @@ class Mirror:
             self.toggle_help()
         elif key == pygame.K_F11:
             self.toggle_fullscreen()
+        elif key == pygame.K_F6:
+            self.set_pad_mode(not self.pad_mode)
+        elif key == pygame.K_F8:
+            self.close_apps() if self.apps_open else self.open_apps()
+        elif key == pygame.K_F9:
+            self.take_screenshot()
+        elif key == pygame.K_F10:
+            self.toggle_recording()
         elif self.state == "home":
             if key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
                 self.start_mirror()
@@ -4550,6 +6391,8 @@ class Mirror:
                 if not self.handle_events():
                     break
                 self.check_copies()
+                if not self.check_updater():
+                    break
                 if self.state == "mirror":
                     self.watch_connection()
                     self.keep_streaming()

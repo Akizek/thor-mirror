@@ -26,6 +26,15 @@ import java.nio.charset.StandardCharsets;
  *   KEY:   2, action (0 down, 1 up), screen, keycode (i32), meta state (i32)
  *   PASTE: 3, screen, length (i32), UTF-8 text
  *          -> puts the text in the console's clipboard and pastes it
+ *   PAD KEY: 4, action (0 down, 1 up), screen, keycode (i32)
+ *          -> a gamepad button (KEYCODE_BUTTON_A, DPAD_UP...), as if it came
+ *             from the console's own gamepad
+ *   PAD AXES: 5, screen, then 6 x i16 (-32767..32767): left stick X, Y,
+ *          right stick X, Y, left trigger, right trigger (0..32767)
+ *   EVDEV OPEN: 6, length (u16), path of the console's gamepad (/dev/input/eventN)
+ *   EVDEV: 7, count (u8), then count x (type u16, code u16, value i32)
+ *          -> written to the gamepad's device, then a SYN_REPORT: Android and
+ *             the games see them exactly as presses of the console's own pad
  *
  * And from the console to the PC, after the "OK" line:
  *   CLIPBOARD: 1, length (i32), UTF-8 text  (something was copied on the console)
@@ -35,6 +44,10 @@ final class Control {
     private static final int TYPE_TOUCH = 1;
     private static final int TYPE_KEY = 2;
     private static final int TYPE_PASTE = 3;
+    private static final int TYPE_PAD_KEY = 4;
+    private static final int TYPE_PAD_AXES = 5;
+    private static final int TYPE_EVDEV_OPEN = 6;
+    private static final int TYPE_EVDEV = 7;
     private static final int TO_PC_CLIPBOARD = 1;
     private static final int KEYCODE_PASTE = 279;
     private static final int MAX_TEXT = 1 << 20;
@@ -87,6 +100,31 @@ final class Control {
                     byte[] bytes = new byte[length];
                     in.readFully(bytes);
                     paste(displays, screen, new String(bytes, StandardCharsets.UTF_8));
+                } else if (type == TYPE_PAD_KEY) {
+                    int action = in.readUnsignedByte();
+                    int screen = in.readUnsignedByte();
+                    int keycode = in.readInt();
+                    padKey(displays, action, screen, keycode);
+                } else if (type == TYPE_PAD_AXES) {
+                    int screen = in.readUnsignedByte();
+                    float[] axes = new float[6];
+                    for (int i = 0; i < 6; i++) {
+                        axes[i] = in.readShort() / 32767f;
+                    }
+                    padAxes(displays, screen, axes);
+                } else if (type == TYPE_EVDEV_OPEN) {
+                    byte[] path = new byte[in.readUnsignedShort()];
+                    in.readFully(path);
+                    evdevOpen(new String(path, StandardCharsets.UTF_8));
+                } else if (type == TYPE_EVDEV) {
+                    int count = in.readUnsignedByte();
+                    int[] events = new int[count * 3];
+                    for (int i = 0; i < count; i++) {
+                        events[i * 3] = in.readUnsignedShort();
+                        events[i * 3 + 1] = in.readUnsignedShort();
+                        events[i * 3 + 2] = in.readInt();
+                    }
+                    evdevWrite(events);
                 } else {
                     throw new IOException("unknown message " + type);
                 }
@@ -184,7 +222,7 @@ final class Control {
     }
 
     /** Logical ids of the screens: [main, second...]. */
-    private static int[] displayIds() {
+    static int[] displayIds() {
         try {
             Object global = displayManagerGlobal();
             int[] ids = (int[]) global.getClass().getMethod("getDisplayIds").invoke(global);
@@ -266,6 +304,148 @@ final class Control {
                 keycode, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
                 InputDevice.SOURCE_KEYBOARD);
         inject(event, displayFor(displays, screen));
+    }
+
+    // -- gamepad -------------------------------------------------------------
+
+    private static java.io.FileOutputStream evdev;
+    private static String evdevPath;
+    private static int evdevLogged;
+
+    /** Opens the console's gamepad device to write events into it. */
+    private static void evdevOpen(String path) {
+        if (path.equals(evdevPath) && evdev != null) {
+            return;
+        }
+        try {
+            if (evdev != null) {
+                evdev.close();
+            }
+            evdev = new java.io.FileOutputStream(path);
+            evdevPath = path;
+            System.out.println("INFO gamepad device open: " + path);
+        } catch (IOException e) {
+            evdev = null;
+            evdevPath = null;
+            System.out.println("INFO gamepad device NOT open: " + path + ": " + e);
+        }
+    }
+
+    /** struct input_event, little-endian, then SYN_REPORT. 64-bit Android:
+     *  16 bytes of time (left at 0: the kernel puts its own) + type, code, value. */
+    private static void evdevWrite(int[] events) {
+        if (evdev == null) {
+            return;
+        }
+        boolean wide = String.valueOf(System.getProperty("os.arch")).contains("64");
+        int timeSize = wide ? 16 : 8;
+        int size = timeSize + 8;
+        int count = events.length / 3 + 1;
+        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(size * count)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < count; i++) {
+            boolean syn = i == count - 1;
+            buffer.position(i * size + timeSize);
+            buffer.putShort((short) (syn ? 0 : events[i * 3]));
+            buffer.putShort((short) (syn ? 0 : events[i * 3 + 1]));
+            buffer.putInt(syn ? 0 : events[i * 3 + 2]);
+        }
+        try {
+            evdev.write(buffer.array());
+            evdev.flush();
+            if (evdevLogged < 6) {
+                evdevLogged++;
+                System.out.println("INFO gamepad device: " + (count - 1) + " event(s), first "
+                        + events[0] + "/" + events[1] + "=" + events[2]);
+            }
+        } catch (IOException e) {
+            System.out.println("INFO gamepad device write failed: " + e);
+            evdev = null;
+            evdevPath = null;
+        }
+    }
+
+    private static int padDevice = Integer.MIN_VALUE;
+    private static long padDown;
+
+    /** The console's own gamepad (games listen to it), or -1 (virtual). */
+    private static int padDeviceId() {
+        if (padDevice != Integer.MIN_VALUE) {
+            return padDevice;
+        }
+        padDevice = KeyCharacterMap.VIRTUAL_KEYBOARD;
+        try {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice device = InputDevice.getDevice(id);
+                if (device == null || device.isVirtual()) {
+                    continue;
+                }
+                int sources = device.getSources();
+                if ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                        || (sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+                    padDevice = id;
+                    System.out.println("INFO gamepad: " + device.getName() + " (" + id + ")");
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            System.out.println("INFO no gamepad found: " + e);
+        }
+        return padDevice;
+    }
+
+    private static int padLogged;
+
+    /** Like a real gamepad: no screen given (Android sends it to the app that
+     *  has the focus), source gamepad + keyboard, the console's pad device. */
+    private static void padKey(int[] displays, int action, int screen, int keycode) {
+        long now = SystemClock.uptimeMillis();
+        int device = padDeviceId();
+        KeyEvent event = new KeyEvent(now, now,
+                action == 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
+                keycode, 0, 0, device, 0, 0,
+                InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_KEYBOARD);
+        boolean done = injectFocused(event);
+        if (padLogged < 6) {
+            padLogged++;
+            System.out.println("INFO pad key " + keycode + (action == 0 ? " down" : " up")
+                    + " device " + device + (done ? "" : " NOT injected"));
+        }
+    }
+
+    private static void padAxes(int[] displays, int screen, float[] axes) {
+        long now = SystemClock.uptimeMillis();
+        if (padDown == 0) {
+            padDown = now;
+        }
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].setAxisValue(MotionEvent.AXIS_X, axes[0]);
+        coords[0].setAxisValue(MotionEvent.AXIS_Y, axes[1]);
+        coords[0].setAxisValue(MotionEvent.AXIS_Z, axes[2]);
+        coords[0].setAxisValue(MotionEvent.AXIS_RZ, axes[3]);
+        coords[0].setAxisValue(MotionEvent.AXIS_LTRIGGER, axes[4]);
+        coords[0].setAxisValue(MotionEvent.AXIS_RTRIGGER, axes[5]);
+        coords[0].setAxisValue(MotionEvent.AXIS_BRAKE, axes[4]);
+        coords[0].setAxisValue(MotionEvent.AXIS_GAS, axes[5]);
+        MotionEvent event = MotionEvent.obtain(padDown, now, MotionEvent.ACTION_MOVE, 1,
+                props, coords, 0, 0, 1f, 1f, padDeviceId(), 0,
+                InputDevice.SOURCE_JOYSTICK, 0);
+        injectFocused(event);
+        event.recycle();
+    }
+
+    /** Injects without a screen id: goes where a real gamepad's events go. */
+    private static boolean injectFocused(InputEvent event) {
+        try {
+            Object result = injectMethod.invoke(inputManager, event, INJECT_ASYNC);
+            return !(result instanceof Boolean) || (Boolean) result;
+        } catch (Exception e) {
+            System.out.println("INFO inject failed: " + Server.describe(e));
+            return false;
+        }
     }
 
     private static void inject(InputEvent event, int displayId) {
