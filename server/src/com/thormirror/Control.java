@@ -31,6 +31,10 @@ import java.nio.charset.StandardCharsets;
  *             from the console's own gamepad
  *   PAD AXES: 5, screen, then 6 x i16 (-32767..32767): left stick X, Y,
  *          right stick X, Y, left trigger, right trigger (0..32767)
+ *   EVDEV OPEN: 6, length (u16), path of the console's gamepad (/dev/input/eventN)
+ *   EVDEV: 7, count (u8), then count x (type u16, code u16, value i32)
+ *          -> written to the gamepad's device, then a SYN_REPORT: Android and
+ *             the games see them exactly as presses of the console's own pad
  *
  * And from the console to the PC, after the "OK" line:
  *   CLIPBOARD: 1, length (i32), UTF-8 text  (something was copied on the console)
@@ -42,6 +46,8 @@ final class Control {
     private static final int TYPE_PASTE = 3;
     private static final int TYPE_PAD_KEY = 4;
     private static final int TYPE_PAD_AXES = 5;
+    private static final int TYPE_EVDEV_OPEN = 6;
+    private static final int TYPE_EVDEV = 7;
     private static final int TO_PC_CLIPBOARD = 1;
     private static final int KEYCODE_PASTE = 279;
     private static final int MAX_TEXT = 1 << 20;
@@ -106,6 +112,19 @@ final class Control {
                         axes[i] = in.readShort() / 32767f;
                     }
                     padAxes(displays, screen, axes);
+                } else if (type == TYPE_EVDEV_OPEN) {
+                    byte[] path = new byte[in.readUnsignedShort()];
+                    in.readFully(path);
+                    evdevOpen(new String(path, StandardCharsets.UTF_8));
+                } else if (type == TYPE_EVDEV) {
+                    int count = in.readUnsignedByte();
+                    int[] events = new int[count * 3];
+                    for (int i = 0; i < count; i++) {
+                        events[i * 3] = in.readUnsignedShort();
+                        events[i * 3 + 1] = in.readUnsignedShort();
+                        events[i * 3 + 2] = in.readInt();
+                    }
+                    evdevWrite(events);
                 } else {
                     throw new IOException("unknown message " + type);
                 }
@@ -288,6 +307,63 @@ final class Control {
     }
 
     // -- gamepad -------------------------------------------------------------
+
+    private static java.io.FileOutputStream evdev;
+    private static String evdevPath;
+    private static int evdevLogged;
+
+    /** Opens the console's gamepad device to write events into it. */
+    private static void evdevOpen(String path) {
+        if (path.equals(evdevPath) && evdev != null) {
+            return;
+        }
+        try {
+            if (evdev != null) {
+                evdev.close();
+            }
+            evdev = new java.io.FileOutputStream(path);
+            evdevPath = path;
+            System.out.println("INFO gamepad device open: " + path);
+        } catch (IOException e) {
+            evdev = null;
+            evdevPath = null;
+            System.out.println("INFO gamepad device NOT open: " + path + ": " + e);
+        }
+    }
+
+    /** struct input_event, little-endian, then SYN_REPORT. 64-bit Android:
+     *  16 bytes of time (left at 0: the kernel puts its own) + type, code, value. */
+    private static void evdevWrite(int[] events) {
+        if (evdev == null) {
+            return;
+        }
+        boolean wide = String.valueOf(System.getProperty("os.arch")).contains("64");
+        int timeSize = wide ? 16 : 8;
+        int size = timeSize + 8;
+        int count = events.length / 3 + 1;
+        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(size * count)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < count; i++) {
+            boolean syn = i == count - 1;
+            buffer.position(i * size + timeSize);
+            buffer.putShort((short) (syn ? 0 : events[i * 3]));
+            buffer.putShort((short) (syn ? 0 : events[i * 3 + 1]));
+            buffer.putInt(syn ? 0 : events[i * 3 + 2]);
+        }
+        try {
+            evdev.write(buffer.array());
+            evdev.flush();
+            if (evdevLogged < 6) {
+                evdevLogged++;
+                System.out.println("INFO gamepad device: " + (count - 1) + " event(s), first "
+                        + events[0] + "/" + events[1] + "=" + events[2]);
+            }
+        } catch (IOException e) {
+            System.out.println("INFO gamepad device write failed: " + e);
+            evdev = null;
+            evdevPath = null;
+        }
+    }
 
     private static int padDevice = Integer.MIN_VALUE;
     private static long padDown;

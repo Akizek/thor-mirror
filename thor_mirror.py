@@ -1073,7 +1073,34 @@ def parse_pad_devices(text):
         device["gamepad"] = any(name in text for name in (
             "BTN_GAMEPAD", "BTN_SOUTH", "BTN_A ", "BTN_TL", "ABS_HAT0X", "0130"))
         device["right_rx"] = "ABS_RX" in device["ranges"]
+        device["codes"] = {EVDEV_KEYS[name] for name in re.findall(r"\b(?:BTN|KEY)_\w+", text)
+                           if name in EVDEV_KEYS}
     return devices
+
+
+# Linux key codes of a gamepad (several names for the same code)
+EVDEV_KEYS = {"BTN_A": 0x130, "BTN_SOUTH": 0x130, "BTN_GAMEPAD": 0x130,
+              "BTN_B": 0x131, "BTN_EAST": 0x131, "BTN_X": 0x133, "BTN_NORTH": 0x133,
+              "BTN_Y": 0x134, "BTN_WEST": 0x134, "BTN_TL": 0x136, "BTN_TR": 0x137,
+              "BTN_TL2": 0x138, "BTN_TR2": 0x139, "BTN_SELECT": 0x13a, "BTN_START": 0x13b,
+              "BTN_MODE": 0x13c, "BTN_THUMBL": 0x13d, "BTN_THUMBR": 0x13e,
+              "BTN_DPAD_UP": 0x220, "BTN_DPAD_DOWN": 0x221, "BTN_DPAD_LEFT": 0x222,
+              "BTN_DPAD_RIGHT": 0x223}
+EVDEV_ABS = {"ABS_X": 0, "ABS_Y": 1, "ABS_Z": 2, "ABS_RX": 3, "ABS_RY": 4, "ABS_RZ": 5,
+             "ABS_GAS": 9, "ABS_BRAKE": 10, "ABS_HAT0X": 16, "ABS_HAT0Y": 17}
+# keyboard-gamepad buttons -> Linux codes
+PAD_EVDEV_KEYS = {"a": 0x130, "b": 0x131, "x": 0x133, "y": 0x134, "l1": 0x136,
+                  "r1": 0x137, "l3": 0x13d, "r3": 0x13e, "start": 0x13b, "select": 0x13a}
+
+
+def find_gamepad(serial):
+    """The console's own gamepad: (path, info) from 'getevent -lp', or None."""
+    devices = parse_pad_devices(adb("-s", serial, "shell", "getevent -lp", timeout=10))
+    pads = [(path, info) for path, info in devices.items() if info["gamepad"]]
+    if not pads:
+        return None
+    # the one with the most buttons and sticks
+    return max(pads, key=lambda p: len(p[1]["codes"]) + len(p[1]["ranges"]))
 
 
 def signed32(text):
@@ -1753,6 +1780,18 @@ class Companion:
     def pad_key(self, action, screen, keycode):
         """A gamepad button (KEYCODE_BUTTON_A...), as from the console's gamepad."""
         self._send(bytes([4, action, screen]) + keycode.to_bytes(4, "big", signed=True))
+
+    def evdev_open(self, path):
+        data = path.encode("utf-8")
+        self._send(bytes([6]) + len(data).to_bytes(2, "big") + data)
+
+    def evdev(self, events):
+        """[(type, code, value)] written into the console's gamepad device."""
+        data = bytes([7, len(events)])
+        for kind, code, value in events:
+            data += kind.to_bytes(2, "big") + code.to_bytes(2, "big") \
+                + int(value).to_bytes(4, "big", signed=True)
+        self._send(data)
 
     def pad_axes(self, screen, values):
         """Sticks and triggers: (lx, ly, rx, ry, lt, rt), each from -1 to 1."""
@@ -2454,8 +2493,8 @@ def read_apps(serial):
                          "kind": parts[3]})
         elif parts[0] == "ICON" and len(parts) >= 3:
             icons[parts[1]] = parts[2]
-        elif parts[0].startswith("ERR"):
-            log(f"App list on the device: {line}")
+        elif parts[0].startswith(("ERR", "INFO")):
+            log(f"App list on the device: {line.strip()}")
     for app in apps:
         data = icons.get(app["component"])
         if data:
@@ -3043,6 +3082,10 @@ class Mirror:
         self.pad_names = dict(self.settings.get("pad_names") or {})
         self.pad_down = set()
         self.pad_logged = 0
+        self.pad_device = None          # (path, info) of the console's own gamepad
+        self.pad_device_serial = None
+        self.pad_device_busy = False
+        self.pad_device_open = None     # the companion that has it open
         self.pad_setup = None           # the gamepad keys panel, when open
         # app launcher
         self.apps_open = False
@@ -3593,6 +3636,9 @@ class Mirror:
             return
         self.pad_release_all()
         self.pad_mode = on
+        if on and self.serial and not self.pad_device_busy \
+                and self.pad_device_serial != self.serial:
+            self.find_pad_device()
         if on and not self.control:
             self.set_control(True)          # the gamepad goes through control
         self.save()
@@ -3610,11 +3656,90 @@ class Mirror:
         companion = self.companion
         if not self.controlling():
             return
+        if self.pad_device and self.pad_device_serial == self.serial:
+            events = self.pad_events(name, down)
+            if events is not None:
+                if self.pad_device_open is not companion:
+                    companion.evdev_open(self.pad_device[0])
+                    self.pad_device_open = companion
+                if events:
+                    companion.evdev(events)
+                return
+        elif not self.pad_device_busy and self.pad_device_serial != self.serial:
+            self.find_pad_device()
         code = PAD_CODES.get(name)
         if code is not None:
             companion.pad_key(0 if down else 1, self.key_screen(), code)
         if code is None or name in ("l2", "r2"):
             companion.pad_axes(self.key_screen(), self.pad_axes())
+
+    def find_pad_device(self):
+        """Background: the console's gamepad device, to press its buttons for real."""
+        self.pad_device_busy = True
+        serial = self.serial
+
+        def work():
+            try:
+                found = find_gamepad(serial)
+                self.pad_device = found
+                log(f"Gamepad: console pad {found[0] if found else 'not found'}"
+                    + (f", keys {sorted(found[1]['codes'])}, axes {sorted(found[1]['ranges'])}"
+                       if found else ""))
+            except Exception as exc:
+                log(f"Gamepad: {exc}")
+                self.pad_device = None
+            finally:
+                self.pad_device_serial = serial
+                self.pad_device_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def pad_events(self, name, down):
+        """Linux input events for this gamepad change, or None when the console's
+        pad cannot do it (then it is sent as an Android key instead)."""
+        info = self.pad_device[1]
+        codes, ranges = info["codes"], info["ranges"]
+        held = self.pad_down
+
+        def axis(axis_name, amount):
+            low, high = ranges[axis_name]
+            middle = (low + high) / 2
+            return (3, EVDEV_ABS[axis_name], int(round(middle + amount * (high - middle)
+                                                       if amount >= 0
+                                                       else middle + amount * (middle - low))))
+
+        def trigger(axis_name, on):
+            low, high = ranges[axis_name]
+            return (3, EVDEV_ABS[axis_name], high if on else low)
+        if name in PAD_EVDEV_KEYS:
+            code = PAD_EVDEV_KEYS[name]
+            return [(1, code, 1 if down else 0)] if code in codes else None
+        if name in ("up", "down", "left", "right"):
+            if "ABS_HAT0X" in ranges and "ABS_HAT0Y" in ranges:
+                x = ("right" in held) - ("left" in held)
+                y = ("down" in held) - ("up" in held)
+                return [(3, 16, x), (3, 17, y)]
+            code = {"up": 0x220, "down": 0x221, "left": 0x222, "right": 0x223}[name]
+            return [(1, code, 1 if down else 0)] if code in codes else None
+        if name in ("l2", "r2"):
+            right_rx = info.get("right_rx", False)
+            axis_name = ("ABS_Z" if right_rx else "ABS_BRAKE") if name == "l2" else \
+                ("ABS_RZ" if right_rx else "ABS_GAS")
+            events = []
+            if axis_name in ranges:
+                events.append(trigger(axis_name, down))
+            code = 0x138 if name == "l2" else 0x139
+            if code in codes:
+                events.append((1, code, 1 if down else 0))
+            return events or None
+        lx, ly, rx, ry, _, _ = self.pad_axes()
+        if name.startswith("ls_"):
+            if "ABS_X" not in ranges or "ABS_Y" not in ranges:
+                return None
+            return [axis("ABS_X", lx), axis("ABS_Y", ly)]
+        right = ("ABS_RX", "ABS_RY") if info.get("right_rx") else ("ABS_Z", "ABS_RZ")
+        if right[0] not in ranges or right[1] not in ranges:
+            return None
+        return [axis(right[0], rx), axis(right[1], ry)]
 
     def pad_axes(self):
         held = self.pad_down

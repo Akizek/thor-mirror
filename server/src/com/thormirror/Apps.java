@@ -5,7 +5,11 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
+import android.annotation.TargetApi;
 import android.graphics.Canvas;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Looper;
@@ -90,22 +94,75 @@ public final class Apps {
         return text.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim();
     }
 
+    private static int iconFailures;
+
     private static String icon(ResolveInfo info, PackageManager pm) {
+        Drawable drawable;
         try {
-            Drawable drawable = info.loadIcon(pm);
-            if (drawable == null) {
+            drawable = info.loadIcon(pm);
+        } catch (Throwable t) {
+            failed(info, "load", t);
+            return null;
+        }
+        if (drawable == null) {
+            return null;
+        }
+        Bitmap bitmap = null;
+        // Adaptive icons (most apps since Android 8): their two layers are drawn
+        // one after the other, clipped to a rounded square.
+        if (Build.VERSION.SDK_INT >= 26 && drawable instanceof AdaptiveIconDrawable) {
+            try {
+                bitmap = adaptive((AdaptiveIconDrawable) drawable);
+            } catch (Throwable t) {
+                failed(info, "adaptive", t);
+            }
+        }
+        if (bitmap == null) {
+            try {
+                bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bitmap);
+                drawable.setBounds(0, 0, ICON_SIZE, ICON_SIZE);
+                drawable.draw(canvas);
+            } catch (Throwable t) {
+                failed(info, "draw", t);
                 return null;
             }
-            Bitmap bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(bitmap);
-            drawable.setBounds(0, 0, ICON_SIZE, ICON_SIZE);
-            drawable.draw(canvas);
+        }
+        try {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
             bitmap.recycle();
             return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
         } catch (Throwable t) {
+            failed(info, "png", t);
             return null;
+        }
+    }
+
+    @TargetApi(26)
+    private static Bitmap adaptive(AdaptiveIconDrawable icon) {
+        Bitmap bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Path round = new Path();
+        float r = ICON_SIZE * 0.22f;
+        round.addRoundRect(new RectF(0, 0, ICON_SIZE, ICON_SIZE), r, r, Path.Direction.CW);
+        canvas.clipPath(round);
+        // layers are 108 units wide, of which the middle 72 show
+        int extra = ICON_SIZE * 18 / 72;
+        Drawable[] layers = {icon.getBackground(), icon.getForeground()};
+        for (Drawable layer : layers) {
+            if (layer != null) {
+                layer.setBounds(-extra, -extra, ICON_SIZE + extra, ICON_SIZE + extra);
+                layer.draw(canvas);
+            }
+        }
+        return bitmap;
+    }
+
+    private static void failed(ResolveInfo info, String step, Throwable t) {
+        if (iconFailures++ < 5) {
+            System.out.println("INFO icon " + info.activityInfo.packageName + " (" + step + "): "
+                    + Server.describe(t));
         }
     }
 }
