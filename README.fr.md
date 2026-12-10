@@ -159,10 +159,14 @@ Le [journal des versions](CHANGELOG.md) détaille les changements.
 ## Crédits
 
 - Écrit par **Akizek**, avec l'aide d'une IA.
-- Une partie du programme de la console (`FakeContext.java`, `AudioCapture.java` : la capture du son) est adaptée de [scrcpy](https://github.com/Genymobile/scrcpy) de Genymobile et Romain Vimont, sous licence Apache 2.0 — voir [`licenses/scrcpy-Apache-2.0.txt`](licenses/scrcpy-Apache-2.0.txt). Tout le reste est le code de Thor Mirror.
+- Une partie du programme de la console (`FakeContext.java`, `AudioCapture.java` : la capture du son ; dans `Power.java`, l'extinction des écrans ; dans `Apps.java`, le contexte d'application pour les icônes) est adaptée de [scrcpy](https://github.com/Genymobile/scrcpy) de Genymobile et Romain Vimont, sous licence Apache 2.0 — voir [`licenses/scrcpy-Apache-2.0.txt`](licenses/scrcpy-Apache-2.0.txt). Tout le reste est le code de Thor Mirror.
 - Utilise PyAV, pygame, NumPy, python-sounddevice et **adb** de Google. Le paquet Windows inclut leurs licences.
 
 Projet indépendant, sans lien avec AYN, Google ou le projet scrcpy.
+
+## Soutenir
+
+Thor Mirror est gratuit. S'il vous est utile, vous pouvez soutenir son développement sur [Ko-fi](https://ko-fi.com/akizek) ☕
 
 ## Licence
 

@@ -1,3 +1,8 @@
+/*
+ * Thor Mirror - MIT License, see LICENSE.
+ * Portions adapted from scrcpy (loading DisplayControl to turn the screens off), Copyright (C) Genymobile and Romain Vimont,
+ * licensed under the Apache License 2.0 (see licenses/scrcpy-Apache-2.0.txt).
+ */
 package com.thormirror;
 
 import android.os.IBinder;

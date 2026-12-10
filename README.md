@@ -214,10 +214,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). In short, on Windows:
 ## Credits
 
 - Written by **Akizek**, with the help of an AI assistant.
-- Parts of the console program (`FakeContext.java`, `AudioCapture.java`: how the sound is captured) are adapted from [scrcpy](https://github.com/Genymobile/scrcpy) by Genymobile and Romain Vimont, under the Apache License 2.0 — see [`licenses/scrcpy-Apache-2.0.txt`](licenses/scrcpy-Apache-2.0.txt). Everything else is Thor Mirror's own code.
+- Parts of the console program (`FakeContext.java`, `AudioCapture.java`: how the sound is captured; in `Power.java`, how the screens are turned off; in `Apps.java`, how app icons get an application context) are adapted from [scrcpy](https://github.com/Genymobile/scrcpy) by Genymobile and Romain Vimont, under the Apache License 2.0 — see [`licenses/scrcpy-Apache-2.0.txt`](licenses/scrcpy-Apache-2.0.txt). Everything else is Thor Mirror's own code.
 - Built with [PyAV](https://github.com/PyAV-Org/PyAV), [pygame](https://www.pygame.org/), [NumPy](https://numpy.org/), [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) and Google's **adb**. The Windows package includes their notices (`THIRD-PARTY-NOTICES.txt`, `licenses/`).
 
 Thor Mirror is an independent project, not affiliated with or endorsed by AYN, Google or the scrcpy project.
+
+## Support
+
+Thor Mirror is free. If it is useful to you, you can support its development on [Ko-fi](https://ko-fi.com/akizek) ☕
 
 ## License
 

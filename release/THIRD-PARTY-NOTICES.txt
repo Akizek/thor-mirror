@@ -21,6 +21,7 @@ folder, so they can be replaced by other versions.
 
 thor-mirror-server.jar (the part that runs on the device) is Thor Mirror's
 own code, except for parts of the sound capture (a shell context and an
-audio policy) adapted from scrcpy by Genymobile and Romain Vimont, under
+audio policy), of turning the screens off (loading DisplayControl) and of
+the application context used for app icons, adapted from scrcpy by Genymobile and Romain Vimont, under
 the Apache License 2.0: see licenses/scrcpy-Apache-2.0.txt.
 https://github.com/Genymobile/scrcpy
