@@ -1066,6 +1066,9 @@ def parse_pad_devices(text):
         if current is None:
             continue
         current["text"] += line + "\n"
+        named = re.search(r'name:\s+"([^"]*)"', line)
+        if named and "name" not in current:
+            current["name"] = named.group(1)
         for axis, _value, low, high in PAD_RANGE.findall(line):
             current["ranges"][axis] = (int(low), int(high))
     for device in devices.values():
@@ -1094,6 +1097,12 @@ EVDEV_ABS = {"ABS_X": 0, "ABS_Y": 1, "ABS_Z": 2, "ABS_RX": 3, "ABS_RY": 4, "ABS_
 # Y (left) = BTN_NORTH/0x133.
 PAD_EVDEV_KEYS = {"a": 0x131, "b": 0x130, "x": 0x134, "y": 0x133, "l1": 0x136,
                   "r1": 0x137, "l3": 0x13d, "r3": 0x13e, "start": 0x13b, "select": 0x13a}
+# The AYN Thor's gamepad has two modes (in the console's settings). The codes
+# above are its "Xbox" mode. In "Standard" mode each button sends the code of
+# its own letter (A = BTN_A...), so A / B and X / Y come out crossed.
+PAD_EVDEV_STANDARD = {**PAD_EVDEV_KEYS, "a": 0x130, "b": 0x131, "x": 0x133, "y": 0x134}
+FACE_SWAP = {"south": "east", "east": "south", "north": "west", "west": "north"}
+FACE_MODES = {"xbox": "Xbox mode", "standard": "Standard mode"}
 
 
 def find_gamepad(serial):
@@ -1115,9 +1124,10 @@ class PadWatcher:
     """Reads the console's buttons and sticks with getevent (background thread).
     The main thread reads .pressed, .sticks, .triggers and .ripples."""
 
-    def __init__(self, serial, custom=None):
+    def __init__(self, serial, custom=None, standard=False):
         self.serial = serial
         self.custom = dict(custom or {})    # codes taught with "Set up buttons"
+        self.standard = standard            # the console's gamepad in "Standard" mode
         self.learner = None                 # set while teaching: gets (device, code)
         self.proc = None
         self.alive = True
@@ -1136,7 +1146,8 @@ class PadWatcher:
         try:
             self.devices = parse_pad_devices(
                 adb("-s", self.serial, "shell", "getevent -lp", timeout=10))
-            pads = [path for path, d in self.devices.items() if d["gamepad"]]
+            pads = [f"{path} ({d.get('name', '?')})" for path, d in self.devices.items()
+                    if d["gamepad"]]
             log(f"Buttons: gamepad devices {pads or 'not found'}")
             # -tt: a terminal on the console side, so each event comes at once
             # instead of waiting in a buffer.
@@ -1171,8 +1182,10 @@ class PadWatcher:
             name = self.custom.get(f"{device} {code}") or self.custom.get(code)
             if name is None:
                 name = PAD_KEYS.get(code)
-            if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
-                name = PAD_CODES.get(int(code, 16))
+                if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
+                    name = PAD_CODES.get(int(code, 16))
+                if self.standard:
+                    name = FACE_SWAP.get(name, name)
             if name is None:
                 if code not in self.unknown:
                     self.unknown.add(code)
@@ -2056,6 +2069,10 @@ FR = {
     "Space: skip this one     Backspace: default buttons     Esc: cancel":
         "Espace : passer     Retour arrière : boutons par défaut     Échap : annuler",
     "Buttons back to default": "Boutons remis par défaut",
+    "Console gamepad": "Manette de la console",
+    "Xbox mode": "Mode Xbox",
+    "Standard mode": "Mode standard",
+    "Console gamepad: {mode}": "Manette de la console : {mode}",
     # 0.10: lighter menu, captures, updates
     "Connected by USB": "Branchée en USB",
     "{name} on Wi-Fi": "{name} en Wi-Fi",
@@ -3034,6 +3051,9 @@ class Mirror:
             else args.control == "on"
         # The console's refresh rate while mirroring: 60 Hz (cooler, default)
         # or 120 Hz. The console's own setting comes back at the end.
+        self.face_mode = self.settings.get("face_buttons", "xbox")
+        if self.face_mode not in FACE_MODES:
+            self.face_mode = "xbox"
         self.refresh = self.settings.get("refresh", 60)
         if self.refresh not in (60, 120):
             self.refresh = 60
@@ -3200,6 +3220,7 @@ class Mirror:
                     sound=self.sound, control=self.control, show_more=self.show_more,
                     pad_mode=self.pad_mode, pad_keys=self.pad_keys, pad_names=self.pad_names,
                     console_screen=self.console_screen, refresh=self.refresh, lang=LANG,
+                    face_buttons=self.face_mode,
                     sizes={k: list(v) for k, v in self.known_sizes.items()})
         data.pop("show_fps", None)
         data.pop("screen_off", None)
@@ -3757,8 +3778,9 @@ class Mirror:
         def trigger(axis_name, on):
             low, high = ranges[axis_name]
             return (3, EVDEV_ABS[axis_name], high if on else low)
-        if name in PAD_EVDEV_KEYS:
-            code = PAD_EVDEV_KEYS[name]
+        evdev_keys = PAD_EVDEV_STANDARD if self.face_mode == "standard" else PAD_EVDEV_KEYS
+        if name in evdev_keys:
+            code = evdev_keys[name]
             return [(1, code, 1 if down else 0)] if code in codes else None
         if name in ("up", "down", "left", "right"):
             if "ABS_HAT0X" in ranges and "ABS_HAT0Y" in ranges:
@@ -5296,6 +5318,9 @@ class Mirror:
                        REFRESH_COLORS[60]),
                       ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120,
                        REFRESH_COLORS[120])]
+            items.append((tr("Console gamepad"), None, False, None))
+            items += [(tr(label), (lambda m=m: self.set_face_mode(m)), self.face_mode == m, None)
+                      for m, label in FACE_MODES.items()]
             if self.screen_choice == "both" and self.layout == "thor":
                 items.append((tr("Thor view"), None, False, None))
                 items.append((tr("Set up buttons") + "   F7", self.start_teach, False, None))
@@ -5781,7 +5806,8 @@ class Mirror:
             return
         if self.pad:
             self.pad.stop()
-        self.pad = PadWatcher(self.serial, self.settings.get("thor_buttons"))
+        self.pad = PadWatcher(self.serial, self.settings.get("thor_buttons"),
+                              self.face_mode == "standard")
         if self.teach:
             self.pad.learner = self.on_learn
         self.pad_retry = time.monotonic() + 5
@@ -5847,6 +5873,19 @@ class Mirror:
             if self.teach:
                 self.teach["step"] += 1
                 self.teach["until"] = 0.0
+        self.dirty = True
+
+    def set_face_mode(self, mode):
+        """The console's gamepad mode, Xbox or Standard: A / B and X / Y swap."""
+        if mode == self.face_mode:
+            return
+        self.pad_release_all()
+        self.face_mode = mode
+        if self.pad:
+            self.pad.standard = mode == "standard"
+        self.save()
+        log(f"Console gamepad: {mode} mode")
+        self.toast(tr("Console gamepad: {mode}").format(mode=tr(FACE_MODES[mode])))
         self.dirty = True
 
     def reset_teach(self):

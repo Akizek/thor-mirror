@@ -149,6 +149,8 @@ Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirr
 
 **Set up buttons :** si un bouton s'allume au mauvais endroit ou pas du tout (un autre firmware ou une autre console peut envoyer d'autres codes), choisis **Set up buttons** dans la barre du haut (liste *Both screens* ou *More*) ou appuie sur `F7` puis appuie sur chaque bouton quand il est entouré en doré : Home, Back, le bouton AYN, Select, Start, puis A, B, X, Y, L1, R1, L3 et R3. Thor Mirror s'en souvient (`Espace` passe un bouton, `Retour arrière` remet les boutons par défaut, `Échap` annule). La croix, les sticks et L2 / R2 sont lus sur les axes de la manette et n'ont pas besoin de réglage.
 
+**Manette de la console : mode Xbox / mode standard :** la manette de l'AYN Thor a deux modes dans ses propres réglages. Thor Mirror attend le *mode Xbox*. Si la console est en mode *Standard*, A et B (et X et Y) s'allument inversés : choisis **Standard mode** dans la liste *More* de la barre du haut. Le clavier-manette suit le même choix.
+
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 
 ## Limites (version 0.10)

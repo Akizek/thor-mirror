@@ -181,6 +181,8 @@ With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror dr
 
 **Set up buttons:** if a button lights up in the wrong place or not at all (another firmware or console can send other codes), choose **Set up buttons** in the toolbar (*Both screens* or *More* list) or press `F7` and press each button when it is circled in gold: Home, Back, the AYN button, Select, Start, then A, B, X, Y, L1, R1, L3 and R3. Thor Mirror remembers them (`Space` skips a button, `Backspace` goes back to the default buttons, `Esc` cancels). The D-pad, the sticks and L2 / R2 are read from the gamepad's axes and need no setup.
 
+**Console gamepad: Xbox mode / Standard mode:** the AYN Thor's gamepad has two modes in its own settings. Thor Mirror expects *Xbox mode*. If the console is in *Standard* mode, A and B (and X and Y) light up crossed: choose **Standard mode** in the toolbar's *More* list. Keyboard as a gamepad follows the same choice.
+
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 
 ## Limits (version 0.10)
