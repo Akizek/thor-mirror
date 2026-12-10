@@ -2,6 +2,15 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- *Set up buttons* (Thor view) and *Gamepad keys* were saved under the same name in `settings.json`, so changing a gamepad key wiped the learned Thor buttons. The learned buttons now have their own place (`thor_buttons`); old settings are moved there by themselves.
+- *Gamepad keys*: `F6`, `F8`–`F11` and `Esc` are kept by Thor Mirror and can no longer be given to a button (they never reached the console); a short message asks for another key.
+
+### Changed
+- README: a *Gamepad keys* section explains how to give any key to any button.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

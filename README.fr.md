@@ -105,6 +105,10 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 
 Avec le **contrôle activé**, le clavier va à la console, sauf `F6`, `F8`, `F9`, `F10`, `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
 
+### Touches de la manette
+
+En mode *Clavier : manette* (`F6`), n'importe quelle touche du PC peut appuyer sur n'importe quel bouton de la console. Ouvre **More settings › Gamepad keys...**, clique sur un bouton (A, L1, Start, stick gauche haut...), puis appuie sur la touche voulue. Une touche déjà prise par un autre bouton échange sa place avec lui. **Set them all** demande tous les boutons à la suite, **Reset** remet les touches par défaut. Les touches sont gardées dans `settings.json` sur chaque PC : un ami règle ses propres touches sur son PC. `F6`, `F8`–`F11` et `Échap` restent à Thor Mirror.
+
 ### Presse-papiers
 
 - **Copier-coller** (il faut le *contrôle activé*) : `Ctrl+V` dans la fenêtre colle le texte du PC sur la console. Le texte que tu copies sur la console arrive tout seul dans le presse-papiers du PC.

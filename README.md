@@ -110,6 +110,10 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 
 With **Control: on**, the keyboard goes to the console, except `F6`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
 
+### Gamepad keys
+
+With *Keyboard: Gamepad* (`F6`), any key of the PC can press any button of the console. Open **More settings › Gamepad keys...**, click a button (A, L1, Start, left stick up...), then press the key you want. A key already used by another button swaps with it. **Set them all** asks every button in a row, **Reset** brings the default keys back. The keys are saved in `settings.json` on each PC, so a friend sets up their own keys on their own PC. `F6`, `F8`–`F11` and `Esc` stay with Thor Mirror.
+
 ### Clipboard
 
 - **Copy and paste** (needs *Control: on*): `Ctrl+V` in the window pastes the PC's text on the console. Text you copy on the console goes to the PC's clipboard by itself.

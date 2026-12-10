@@ -2081,6 +2081,8 @@ FR = {
     "Click a button, then press the key you want. Esc: cancel.":
         "Clique sur un bouton, puis appuie sur la touche voulue. Échap : annuler.",
     "Press a key...": "Appuie sur une touche...",
+    "{key} is used by Thor Mirror: choose another key":
+        "{key} est utilisée par Thor Mirror : choisis une autre touche",
     "Done": "Terminé",
     "Reset": "Par défaut",
     "Set them all": "Tout régler à la suite",
@@ -2442,6 +2444,9 @@ PAD_ACTIONS = [
 PAD_ANDROID_KEYS = {name: code for name, _, code, _ in PAD_ACTIONS}
 PAD_DEFAULTS = {name: scan for name, _, _, scan in PAD_ACTIONS}
 PAD_LABELS = {name: label for name, label, _, _ in PAD_ACTIONS}
+# keys Thor Mirror keeps for itself (they never reach the console)
+PAD_RESERVED = (pygame.K_ESCAPE, pygame.K_F6, pygame.K_F8, pygame.K_F9, pygame.K_F10,
+                pygame.K_F11)
 
 # Names of keys by scancode (USB HID numbers), as on a QWERTY keyboard
 SCAN_NAMES = {**{4 + i: chr(65 + i) for i in range(26)},
@@ -3086,6 +3091,12 @@ class Mirror:
         self.pad_mode = bool(self.settings.get("pad_mode", False))
         self.pad_keys = dict(PAD_DEFAULTS)
         saved_keys = self.settings.get("pad_keys")
+        if isinstance(saved_keys, dict) and saved_keys \
+                and all(isinstance(v, str) for v in saved_keys.values()):
+            # up to 0.10.0, "Set up buttons" saved its codes under "pad_keys" too
+            # (and the gamepad keys then wrote over them): move them to their own place
+            self.settings.setdefault("thor_buttons", saved_keys)
+            saved_keys = None
         if isinstance(saved_keys, dict):
             for name, scan in saved_keys.items():
                 if name in PAD_DEFAULTS and isinstance(scan, int):
@@ -3786,6 +3797,9 @@ class Mirror:
             return
         if event.key == pygame.K_ESCAPE:
             self.pad_setup["wait"] = None
+        elif event.key in PAD_RESERVED:
+            self.toast(tr("{key} is used by Thor Mirror: choose another key").format(
+                key=pygame.key.name(event.key).upper()), 3)
         else:
             scan = event.scancode
             old = self.pad_keys.get(wait)
@@ -5742,7 +5756,7 @@ class Mirror:
             return
         if self.pad:
             self.pad.stop()
-        self.pad = PadWatcher(self.serial, self.settings.get("pad_keys"))
+        self.pad = PadWatcher(self.serial, self.settings.get("thor_buttons"))
         if self.teach:
             self.pad.learner = self.on_learn
         self.pad_retry = time.monotonic() + 5
@@ -5830,7 +5844,7 @@ class Mirror:
             for device, code in codes:
                 uses.setdefault(code, set()).add(name)
                 exact.setdefault((device, code), set()).add(name)
-        taught = {k: v for k, v in (self.settings.get("pad_keys") or {}).items()
+        taught = {k: v for k, v in (self.settings.get("thor_buttons") or {}).items()
                   if v not in found}
         for name, codes in found.items():
             # a button that also sends a code of another button: keep only
@@ -5840,8 +5854,8 @@ class Mirror:
                 # the same code from two buttons: tell them apart by device
                 key = f"{device} {code}" if len(uses[code]) > 1 else code
                 taught[key] = name
-        self.settings["pad_keys"] = taught
-        save_settings(self.settings)
+        self.settings["thor_buttons"] = taught
+        self.save()
         if self.pad:
             self.pad.custom = dict(taught)
         log(f"Buttons: saved {taught}")
