@@ -100,14 +100,14 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 | `F` | Info dans le coin : USB / Wi-Fi, qualité, images par seconde |
 | `O` | Écran de la console : allumé › sombre › éteint (contrôle désactivé) |
 | `R` | Console à 60 Hz › 120 Hz (contrôle désactivé) |
-| `T` | Vue Thor : régler les petits boutons (contrôle désactivé) |
+| `F7` / `T` | Vue Thor : régler les boutons de la console (`T` seulement contrôle désactivé) |
 | `H` / `F1` | Aide |
 
-Avec le **contrôle activé**, le clavier va à la console, sauf `F6`, `F8`, `F9`, `F10`, `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
+Avec le **contrôle activé**, le clavier va à la console, sauf `F6`, `F7`, `F8`, `F9`, `F10`, `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
 
 ### Touches de la manette
 
-En mode *Clavier : manette* (`F6`), n'importe quelle touche du PC peut appuyer sur n'importe quel bouton de la console. Ouvre **More settings › Gamepad keys...**, clique sur un bouton (A, L1, Start, stick gauche haut...), puis appuie sur la touche voulue. Une touche déjà prise par un autre bouton échange sa place avec lui. **Set them all** demande tous les boutons à la suite, **Reset** remet les touches par défaut. Les touches sont gardées dans `settings.json` sur chaque PC : un ami règle ses propres touches sur son PC. `F6`, `F8`–`F11` et `Échap` restent à Thor Mirror.
+En mode *Clavier : manette* (`F6`), n'importe quelle touche du PC peut appuyer sur n'importe quel bouton de la console. Ouvre **More settings › Gamepad keys...**, clique sur un bouton (A, L1, Start, stick gauche haut...), puis appuie sur la touche voulue. Une touche déjà prise par un autre bouton échange sa place avec lui. **Set them all** demande tous les boutons à la suite, **Reset** remet les touches par défaut. Les touches sont gardées dans `settings.json` sur chaque PC : un ami règle ses propres touches sur son PC. `F6`–`F11` et `Échap` restent à Thor Mirror.
 
 ### Presse-papiers
 
@@ -147,7 +147,7 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 
 Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirror dessine la console comme l'AYN Thor et lit ses boutons en direct avec l'outil `getevent` d'Android (rien à installer en plus) : X/Y/A/B dans leurs couleurs, la croix, les deux sticks avec leurs anneaux lumineux, L1/R1 devant et L2/R2 derrière, Select / Start aux coins hauts de l'écran du bas, Home / Back à ses coins bas et le bouton AYN en bas au milieu. Les boutons appuyés s'allument avec une onde, les sticks bougent et les gâchettes analogiques se remplissent. Ça marche en USB et en Wi-Fi.
 
-**Set up buttons :** si un bouton s'allume au mauvais endroit ou pas du tout (un autre firmware ou une autre console peut envoyer d'autres codes), clique sur **Set up buttons** en haut de la fenêtre (ou appuie sur `T`) puis appuie sur chaque bouton quand il est entouré en doré : Home, Back, le bouton AYN, Select, Start, puis A, B, X, Y, L1, R1, L3 et R3. Thor Mirror s'en souvient (`Espace` passe un bouton, `Retour arrière` remet les boutons par défaut, `Échap` annule). La croix, les sticks et L2 / R2 sont lus sur les axes de la manette et n'ont pas besoin de réglage.
+**Set up buttons :** si un bouton s'allume au mauvais endroit ou pas du tout (un autre firmware ou une autre console peut envoyer d'autres codes), choisis **Set up buttons** dans la barre du haut (liste *Both screens* ou *More*) ou appuie sur `F7` puis appuie sur chaque bouton quand il est entouré en doré : Home, Back, le bouton AYN, Select, Start, puis A, B, X, Y, L1, R1, L3 et R3. Thor Mirror s'en souvient (`Espace` passe un bouton, `Retour arrière` remet les boutons par défaut, `Échap` annule). La croix, les sticks et L2 / R2 sont lus sur les axes de la manette et n'ont pas besoin de réglage.
 
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 

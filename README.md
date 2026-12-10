@@ -105,14 +105,14 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 | `F` | Corner info: USB / Wi-Fi, quality, pictures per second |
 | `O` | Console screen: on › dark › off (control off) |
 | `R` | Console at 60 Hz › 120 Hz (control off) |
-| `T` | Thor view: set up the small buttons (control off) |
+| `F7` / `T` | Thor view: set up the console's buttons (`T` only with control off) |
 | `H` / `F1` | Help |
 
-With **Control: on**, the keyboard goes to the console, except `F6`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
+With **Control: on**, the keyboard goes to the console, except `F6`, `F7`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
 
 ### Gamepad keys
 
-With *Keyboard: Gamepad* (`F6`), any key of the PC can press any button of the console. Open **More settings › Gamepad keys...**, click a button (A, L1, Start, left stick up...), then press the key you want. A key already used by another button swaps with it. **Set them all** asks every button in a row, **Reset** brings the default keys back. The keys are saved in `settings.json` on each PC, so a friend sets up their own keys on their own PC. `F6`, `F8`–`F11` and `Esc` stay with Thor Mirror.
+With *Keyboard: Gamepad* (`F6`), any key of the PC can press any button of the console. Open **More settings › Gamepad keys...**, click a button (A, L1, Start, left stick up...), then press the key you want. A key already used by another button swaps with it. **Set them all** asks every button in a row, **Reset** brings the default keys back. The keys are saved in `settings.json` on each PC, so a friend sets up their own keys on their own PC. `F6`–`F11` and `Esc` stay with Thor Mirror.
 
 ### Clipboard
 
@@ -179,7 +179,7 @@ Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › T
 
 With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror draws the console like the AYN Thor and reads its buttons live with Android's `getevent` tool (no extra install): X/Y/A/B in their colours, the D-pad, both sticks with their light rings, L1/R1 in front and L2/R2 behind, Select / Start at the top corners of the bottom screen, Home / Back at its bottom corners and the AYN button at the bottom in the middle. Pressed buttons light up with a ripple, the sticks move and the analog triggers fill up. It works over USB and Wi-Fi.
 
-**Set up buttons:** if a button lights up in the wrong place or not at all (another firmware or console can send other codes), click **Set up buttons** at the top of the window (or press `T`) and press each button when it is circled in gold: Home, Back, the AYN button, Select, Start, then A, B, X, Y, L1, R1, L3 and R3. Thor Mirror remembers them (`Space` skips a button, `Backspace` goes back to the default buttons, `Esc` cancels). The D-pad, the sticks and L2 / R2 are read from the gamepad's axes and need no setup.
+**Set up buttons:** if a button lights up in the wrong place or not at all (another firmware or console can send other codes), choose **Set up buttons** in the toolbar (*Both screens* or *More* list) or press `F7` and press each button when it is circled in gold: Home, Back, the AYN button, Select, Start, then A, B, X, Y, L1, R1, L3 and R3. Thor Mirror remembers them (`Space` skips a button, `Backspace` goes back to the default buttons, `Esc` cancels). The D-pad, the sticks and L2 / R2 are read from the gamepad's axes and need no setup.
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 

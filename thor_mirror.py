@@ -2158,7 +2158,7 @@ HELP = {
         "R                 console at 60 Hz / 120 Hz  (control off)",
         "O                 console screen: on / dark / off  (control off)",
         "F                 corner info: link, quality, pictures per second",
-        "T                 Thor view: set up the small buttons  (control off)",
+        "F7  or  T         Thor view: set up the console's buttons  (T: control off)",
         "F9                screenshot   (Videos\\Thor Mirror)",
         "F10               start / stop a video recording (with sound)",
         "F8                apps of the console: open a game",
@@ -2185,7 +2185,7 @@ HELP = {
         "R                 console à 60 Hz / 120 Hz  (contrôle désactivé)",
         "O                 écran de la console : allumé / sombre / éteint",
         "F                 infos dans le coin : liaison, qualité, images/s",
-        "T                 vue Thor : régler les petits boutons",
+        "F7  ou  T         vue Thor : régler les boutons de la console",
         "F9                capture d'écran   (Vidéos\\Thor Mirror)",
         "F10               démarrer / arrêter une vidéo (avec le son)",
         "F8                applis de la console : ouvrir un jeu",
@@ -2467,7 +2467,7 @@ PAD_ANDROID_KEYS = {name: code for name, _, code, _ in PAD_ACTIONS}
 PAD_DEFAULTS = {name: scan for name, _, _, scan in PAD_ACTIONS}
 PAD_LABELS = {name: label for name, label, _, _ in PAD_ACTIONS}
 # keys Thor Mirror keeps for itself (they never reach the console)
-PAD_RESERVED = (pygame.K_ESCAPE, pygame.K_F6, pygame.K_F8, pygame.K_F9, pygame.K_F10,
+PAD_RESERVED = (pygame.K_ESCAPE, pygame.K_F6, pygame.K_F7, pygame.K_F8, pygame.K_F9, pygame.K_F10,
                 pygame.K_F11)
 
 # Names of keys by scancode (USB HID numbers), as on a QWERTY keyboard
@@ -5296,6 +5296,9 @@ class Mirror:
                        REFRESH_COLORS[60]),
                       ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120,
                        REFRESH_COLORS[120])]
+            if self.screen_choice == "both" and self.layout == "thor":
+                items.append((tr("Thor view"), None, False, None))
+                items.append((tr("Set up buttons") + "   F7", self.start_teach, False, None))
             return items
         if menu == "layout":
             return [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
@@ -6341,7 +6344,8 @@ class Mirror:
                         f"{'yes' if companion and companion.has_control() else 'no'})")
             return True
         if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE, pygame.K_F6,
-                                                    pygame.K_F8, pygame.K_F9, pygame.K_F10):
+                                                    pygame.K_F7, pygame.K_F8, pygame.K_F9,
+                                                    pygame.K_F10):
             return False
         if self.pad_mode:
             name = self.pad_by_scan().get(event.scancode)
@@ -6425,7 +6429,7 @@ class Mirror:
             self.set_quality(QUALITY_ORDER[digit])
         elif key == pygame.K_f:
             self.toggle_info()
-        elif key == pygame.K_t:
+        elif key in (pygame.K_t, pygame.K_F7):
             self.start_teach()
         elif key == pygame.K_o:
             self.next_console_screen()
