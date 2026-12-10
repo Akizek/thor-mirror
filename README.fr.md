@@ -147,7 +147,7 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 
 Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirror dessine la console comme l'AYN Thor et lit ses boutons en direct avec l'outil `getevent` d'Android (rien à installer en plus) : X/Y/A/B dans leurs couleurs, la croix, les deux sticks avec leurs anneaux lumineux, L1/R1 devant et L2/R2 derrière, Select / Start aux coins hauts de l'écran du bas, Home / Back à ses coins bas et le bouton AYN en bas au milieu. Les boutons appuyés s'allument avec une onde, les sticks bougent et les gâchettes analogiques se remplissent. Ça marche en USB et en Wi-Fi.
 
-**Set up buttons :** si un petit bouton s'allume au mauvais endroit (un autre firmware peut envoyer d'autres codes), clique sur **Set up buttons** en haut de la fenêtre (ou appuie sur `T`) puis appuie sur chaque bouton quand il est entouré en doré. Thor Mirror s'en souvient (`Espace` passe un bouton, `Échap` annule).
+**Set up buttons :** si un bouton s'allume au mauvais endroit ou pas du tout (un autre firmware ou une autre console peut envoyer d'autres codes), clique sur **Set up buttons** en haut de la fenêtre (ou appuie sur `T`) puis appuie sur chaque bouton quand il est entouré en doré : Home, Back, le bouton AYN, Select, Start, puis A, B, X, Y, L1, R1, L3 et R3. Thor Mirror s'en souvient (`Espace` passe un bouton, `Retour arrière` remet les boutons par défaut, `Échap` annule). La croix, les sticks et L2 / R2 sont lus sur les axes de la manette et n'ont pas besoin de réglage.
 
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 

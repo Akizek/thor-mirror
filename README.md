@@ -179,7 +179,7 @@ Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › T
 
 With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror draws the console like the AYN Thor and reads its buttons live with Android's `getevent` tool (no extra install): X/Y/A/B in their colours, the D-pad, both sticks with their light rings, L1/R1 in front and L2/R2 behind, Select / Start at the top corners of the bottom screen, Home / Back at its bottom corners and the AYN button at the bottom in the middle. Pressed buttons light up with a ripple, the sticks move and the analog triggers fill up. It works over USB and Wi-Fi.
 
-**Set up buttons:** if a small button lights up in the wrong place (another firmware can send other codes), click **Set up buttons** at the top of the window (or press `T`) and press each button when it is circled in gold. Thor Mirror remembers them (`Space` skips a button, `Esc` cancels).
+**Set up buttons:** if a button lights up in the wrong place or not at all (another firmware or console can send other codes), click **Set up buttons** at the top of the window (or press `T`) and press each button when it is circled in gold: Home, Back, the AYN button, Select, Start, then A, B, X, Y, L1, R1, L3 and R3. Thor Mirror remembers them (`Space` skips a button, `Backspace` goes back to the default buttons, `Esc` cancels). The D-pad, the sticks and L2 / R2 are read from the gamepad's axes and need no setup.
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 

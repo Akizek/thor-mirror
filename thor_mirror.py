@@ -1289,7 +1289,19 @@ TEACH_STEPS = [
     ("menu", "the AYN button (bottom middle)"),
     ("select", "SELECT (small button, top left)"),
     ("start", "START (small button, top right)"),
+    # the gamepad's own buttons, for a firmware or a setting that swaps them
+    # (the D-pad, the sticks and L2 / R2 are read from the gamepad's axes)
+    ("east", "A (right face button)"),
+    ("south", "B (bottom face button)"),
+    ("north", "X (top face button)"),
+    ("west", "Y (left face button)"),
+    ("l1", "L1 (left shoulder)"),
+    ("r1", "R1 (right shoulder)"),
+    ("l3", "L3 (press the left stick)"),
+    ("r3", "R3 (press the right stick)"),
 ]
+# where to circle a step's button in the view, when it is drawn under another name
+TEACH_PLACE = {"l3": "lstick", "r3": "rstick"}
 
 
 def thor_controls(g):
@@ -1963,7 +1975,6 @@ FR = {
     "Buttons saved: try them!": "Boutons enregistrés : essaie-les !",
     "Set up buttons {step}/{total}: press {where} on the console":
         "Réglage {step}/{total} : appuie sur {where} sur la console",
-    "Space: skip this one     Esc: cancel": "Espace : passer     Échap : annuler",
     "Something went wrong. Report it on GitHub (menu > Report a bug).":
         "Un problème est survenu. Signale-le sur GitHub (menu > Signaler un bug).",
     "Click anywhere to close this help.": "Clique n'importe où pour fermer l'aide.",
@@ -2034,6 +2045,17 @@ FR = {
     "the AYN button (bottom middle)": "le bouton AYN (en bas au milieu)",
     "SELECT (small button, top left)": "SELECT (petit bouton, en haut à gauche)",
     "START (small button, top right)": "START (petit bouton, en haut à droite)",
+    "A (right face button)": "A (bouton de droite)",
+    "B (bottom face button)": "B (bouton du bas)",
+    "X (top face button)": "X (bouton du haut)",
+    "Y (left face button)": "Y (bouton de gauche)",
+    "L1 (left shoulder)": "L1 (gâchette haute gauche)",
+    "R1 (right shoulder)": "R1 (gâchette haute droite)",
+    "L3 (press the left stick)": "L3 (enfonce le stick gauche)",
+    "R3 (press the right stick)": "R3 (enfonce le stick droit)",
+    "Space: skip this one     Backspace: default buttons     Esc: cancel":
+        "Espace : passer     Retour arrière : boutons par défaut     Échap : annuler",
+    "Buttons back to default": "Boutons remis par défaut",
     # 0.10: lighter menu, captures, updates
     "Connected by USB": "Branchée en USB",
     "{name} on Wi-Fi": "{name} en Wi-Fi",
@@ -5766,7 +5788,7 @@ class Mirror:
             self.pad.stop()
             self.pad = None
 
-    # -- "Set up buttons": press each bottom button once ----------------------
+    # -- "Set up buttons": press each button once ------------------------------
 
     def start_teach(self):
         if not self.wants_pad():
@@ -5824,6 +5846,18 @@ class Mirror:
                 self.teach["until"] = 0.0
         self.dirty = True
 
+    def reset_teach(self):
+        """Forget every taught button: back to the codes of the AYN Thor."""
+        with self.teach_lock:
+            self.teach = None
+        self.settings.pop("thor_buttons", None)
+        if self.pad:
+            self.pad.learner = None
+            self.pad.custom = {}
+        self.save()
+        log("Buttons: back to default")
+        self.toast("Buttons back to default")
+
     def cancel_teach(self):
         self.teach = None
         if self.pad:
@@ -5866,7 +5900,7 @@ class Mirror:
         if not teach or teach["step"] >= len(TEACH_STEPS):
             return
         name, where = TEACH_STEPS[teach["step"]]
-        control = controls.get(name)
+        control = controls.get(TEACH_PLACE.get(name, name))
         if control:
             kind, x, y, size, _ = control
             base_r = (size if isinstance(size, (int, float)) else max(size) / 2) * s
@@ -5883,7 +5917,8 @@ class Mirror:
         self.text_box(tr("Set up buttons {step}/{total}: press {where} on the console").format(
                           step=step, total=len(TEACH_STEPS), where=tr(where)),
                       win_w // 2, 90)
-        self.text_center(tr("Space: skip this one     Esc: cancel"), 130, self.small, TEXT)
+        self.text_center(tr("Space: skip this one     Backspace: default buttons     Esc: cancel"),
+                         130, self.small, TEXT)
 
     def pad_font(self, size):
         size = max(9, int(size))
@@ -6274,6 +6309,8 @@ class Mirror:
                     self.cancel_teach()
                 elif event.key == pygame.K_SPACE:
                     self.skip_teach_step()
+                elif event.key == pygame.K_BACKSPACE:
+                    self.reset_teach()
             elif event.type == pygame.KEYDOWN:
                 if self.forward_key(event, 0):
                     continue

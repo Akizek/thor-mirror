@@ -9,6 +9,7 @@ All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https:
 - *Gamepad keys*: `F6`, `F8`–`F11` and `Esc` are kept by Thor Mirror and can no longer be given to a button (they never reached the console); a short message asks for another key.
 
 ### Changed
+- **Set up buttons** (`T`, Thor view) now also learns A, B, X, Y, L1, R1, L3 and R3, not only Home, Back, AYN, Select and Start: a console or firmware that sends other codes (or swaps A/B) lights the right buttons. `Backspace` during the setup brings back the default buttons.
 - README: a *Gamepad keys* section explains how to give any key to any button.
 
 ## [0.10.0] - 2026-12-09
