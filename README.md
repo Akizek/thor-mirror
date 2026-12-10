@@ -56,6 +56,24 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
   <br><em>Thor view (illustration with simulated presses)</em>
 </p>
 
+## Before you start (on the console, once)
+
+> [!IMPORTANT]
+> Thor Mirror talks to the console through Android's **USB debugging**. It is off on a new console: without it, Thor Mirror shows **No console found**.
+
+1. **Turn on developer options**: *Settings › About* (on some devices *About device* or *About phone*) › tap **Build number** 7 times, until "You are now a developer!". Type the console's PIN if it asks.
+2. **Turn on USB debugging**: *Settings › System › Developer options* (or search "developer" in Settings) › **USB debugging** › OK.
+3. **Plug the console into the PC** with a USB **data** cable (some cables only charge: if nothing happens, try another cable or port).
+4. **Accept the prompt on the console**: "Allow USB debugging?" › tick **Always allow from this computer** › **Allow**. If you missed it, unplug and plug the cable again. Thor Mirror's menu says *Allow USB debugging on the console* while it waits.
+
+The menu then shows **Connected by USB**: you are ready. For Wi-Fi without a cable, see *No cable?* below (it needs *Wireless debugging*, in the same *Developer options*).
+
+**Still "No console found"?**
+- Check the prompt on the console's screen (step 4), and that *USB debugging* is still on.
+- Try another USB cable or port (a data cable, not a charge-only one), plugged into the PC directly rather than through a hub.
+- In *Developer options*, tap **Revoke USB debugging authorizations**, then unplug and plug again to get the prompt back.
+- Close other tools that use adb (Android Studio, scrcpy, other mirroring apps) and restart Thor Mirror.
+
 ## Download
 
 1. Go to [**Releases**](../../releases) and download **`ThorMirror-Setup-v….exe`**.
@@ -74,7 +92,7 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 
 ### First time
 
-1. On the console, turn on **USB debugging**: *Settings › About* › tap *Build number* 7 times, then *Settings › Developer options › USB debugging*.
+1. On the console, turn on **USB debugging** (see [Before you start](#before-you-start-on-the-console-once)).
 2. Plug the console into the PC with a **USB data cable**.
 3. Double-click **`ThorMirror.exe`** and accept the prompt on the console.
 4. In the menu, choose the **screen**, **quality**, **sound** and **control**, then click **Start**.
@@ -152,7 +170,7 @@ Some apps forbid capturing their sound: they stay silent on the PC.
 
 | Problem | Try |
 |---|---|
-| "Device not found" | Plug it in by USB with a **data** cable and accept the USB debugging prompt on the console. |
+| "No console found" / "Device not found" | Turn on USB debugging and accept the prompt on the console: see [Before you start](#before-you-start-on-the-console-once). Use a **data** cable. |
 | Nothing over Wi-Fi | After the console restarts, plug it in by USB once. Check that both are on the same network. |
 | Choppy picture | Choose *Smooth* or *Balanced* and use USB. Press `F` to see the frame rate (it is low on a still screen: that is normal). |
 | No sound on the PC | Check that `thor-mirror-server.jar` is next to `ThorMirror.exe`. Some apps block sound capture. |

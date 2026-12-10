@@ -51,6 +51,24 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
   <br><em>Vue Thor (illustration avec des appuis simulés)</em>
 </p>
 
+## Avant de commencer (sur la console, une seule fois)
+
+> [!IMPORTANT]
+> Thor Mirror parle à la console grâce au **débogage USB** d'Android. Il est désactivé sur une console neuve : sans lui, Thor Mirror affiche **No console found** (aucune console trouvée).
+
+1. **Active les options pour les développeurs** : *Paramètres › À propos* (parfois *À propos de l'appareil* ou *À propos du téléphone*) › appuie **7 fois** sur **Numéro de build**, jusqu'à « Vous êtes maintenant développeur ! ». Tape le code de la console s'il est demandé.
+2. **Active le débogage USB** : *Paramètres › Système › Options pour les développeurs* (ou cherche « développeur » dans les Paramètres) › **Débogage USB** › OK.
+3. **Branche la console au PC** avec un câble USB **de données** (certains câbles ne font que charger : si rien ne se passe, essaie un autre câble ou un autre port).
+4. **Accepte la demande sur la console** : « Autoriser le débogage USB ? » › coche **Toujours autoriser sur cet ordinateur** › **Autoriser**. Si tu l'as ratée, débranche et rebranche le câble. Le menu de Thor Mirror affiche *Allow USB debugging on the console* pendant qu'il attend.
+
+Le menu affiche alors **Connected by USB** : c'est prêt. Pour le Wi-Fi sans câble, voir *Pas de câble ?* plus bas (il faut le *Débogage sans fil*, dans les mêmes *Options pour les développeurs*).
+
+**Toujours « No console found » ?**
+- Regarde l'écran de la console (étape 4), et vérifie que le *Débogage USB* est toujours activé.
+- Essaie un autre câble ou un autre port USB (un câble de données, pas seulement de charge), branché directement sur le PC plutôt que sur un hub.
+- Dans les *Options pour les développeurs*, touche **Révoquer les autorisations de débogage USB**, puis débranche et rebranche pour revoir la demande.
+- Ferme les autres outils qui utilisent adb (Android Studio, scrcpy, d'autres applis de miroir) et relance Thor Mirror.
+
 ## Télécharger
 
 1. Va dans [**Releases**](../../releases) et télécharge **`ThorMirror-Setup-v….exe`**.
@@ -69,7 +87,7 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 
 ### La première fois
 
-1. Sur la console, active le **débogage USB** : *Paramètres › À propos* › appuie 7 fois sur *Numéro de build*, puis *Paramètres › Options pour les développeurs › Débogage USB*.
+1. Sur la console, active le **débogage USB** (voir [Avant de commencer](#avant-de-commencer-sur-la-console-une-seule-fois)).
 2. Branche la console au PC avec un **câble USB de données**.
 3. Double-clique sur **`ThorMirror.exe`** et accepte la demande sur la console.
 4. Dans le menu, choisis l'**écran**, la **qualité**, le **son** et le **contrôle**, puis clique sur **Start**.
@@ -136,7 +154,7 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 
 | Problème | Essaie |
 |---|---|
-| « Device not found » | Branche en USB avec un câble **de données** et accepte la demande de débogage sur la console. |
+| « No console found » / « Device not found » | Active le débogage USB et accepte la demande sur la console : voir [Avant de commencer](#avant-de-commencer-sur-la-console-une-seule-fois). Utilise un câble **de données**. |
 | Rien en Wi-Fi | Après un redémarrage de la console, branche-la une fois en USB. Vérifie que les deux sont sur le même réseau. |
 | Image saccadée | Choisis *Smooth* ou *Balanced* et passe en USB. L'indicateur (`F`) affiche les images par seconde (peu sur un écran immobile : c'est normal). |
 | Pas de son sur le PC | Vérifie que `thor-mirror-server.jar` est à côté de `ThorMirror.exe`. Certaines applis bloquent la capture. |

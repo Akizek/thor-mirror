@@ -193,6 +193,18 @@ def list_devices():
     return devices
 
 
+def usb_waiting():
+    """State of a device on USB that is not ready yet ('unauthorized': the
+    console still shows "Allow USB debugging?"), or None."""
+    try:
+        for serial, state in list_devices():
+            if state != "device" and not is_network_serial(serial):
+                return state
+    except Exception:
+        pass
+    return None
+
+
 def is_network_serial(serial):
     return ":" in serial or "_adb-tls" in serial
 
@@ -2078,6 +2090,19 @@ FR = {
     "{name} on Wi-Fi": "{name} en Wi-Fi",
     "Wi-Fi ({ip})": "Wi-Fi ({ip})",
     "No console found": "Aucune console trouvée",
+    "No console found. On the console: Settings > About > tap Build number 7 times, then "
+    "Developer options > USB debugging. Plug it in with a data cable, or pair it without "
+    "a cable.":
+        "Aucune console trouvée. Sur la console : Paramètres > À propos > appuie 7 fois sur "
+        "Numéro de build, puis Options pour les développeurs > Débogage USB. Branche-la avec "
+        "un câble de données, ou associe-la sans câble.",
+    "Allow USB debugging on the console": "Autorise le débogage USB sur la console",
+    "On the console's screen: tick \"Always allow from this computer\", then tap Allow.":
+        "Sur l'écran de la console : coche « Toujours autoriser sur cet ordinateur », "
+        "puis touche Autoriser.",
+    "Console not ready on USB": "Console pas prête en USB",
+    "Unplug and plug the cable again, then allow USB debugging on the console.":
+        "Débranche et rebranche le câble, puis autorise le débogage USB sur la console.",
     "Enter / Space": "Entrée / Espace",
     "Pair the console over Wi-Fi with a 6-digit code (once).":
         "Associer la console en Wi-Fi avec un code à 6 chiffres (une seule fois).",
@@ -3086,6 +3111,7 @@ class Mirror:
         self.fullscreen = False
         self.usb = None                 # serial seen over USB by the watcher
         self.usb_checked = False
+        self.usb_waiting = None         # a console on USB not allowed yet
         self.connecting = False
         self.pending = None
         self.started_at = 0.0
@@ -3256,6 +3282,10 @@ class Mirror:
         last_wifi = 0.0
         while True:
             usb = find_usb(self.args.serial)
+            waiting = None if usb else usb_waiting()
+            if waiting != self.usb_waiting:
+                self.usb_waiting = waiting
+                self.dirty = True
             if usb != self.usb or not self.usb_checked:
                 self.usb = usb
                 self.usb_checked = True
@@ -4444,12 +4474,22 @@ class Mirror:
             return ("wifi", tr("{name} on Wi-Fi").format(name=name), WIFI,
                     tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
                         name=name, ip=ip))
+        if self.usb_waiting == "unauthorized":
+            return ("alert", tr("Allow USB debugging on the console"), ACCENT,
+                    tr("On the console's screen: tick \"Always allow from this computer\", "
+                       "then tap Allow."))
+        if self.usb_waiting:
+            return ("alert", tr("Console not ready on USB"), BAD,
+                    tr("Unplug and plug the cable again, then allow USB debugging "
+                       "on the console."))
         ip = self.args.ip or load_ip()
         if ip:
             return ("wifi", tr("Wi-Fi ({ip})").format(ip=ip), WIFI,
                     tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip))
         return ("alert", tr("No console found"), BAD,
-                tr("No console found. Plug it in by USB, or pair it without a cable."))
+                tr("No console found. On the console: Settings > About > tap Build number "
+                   "7 times, then Developer options > USB debugging. Plug it in with a "
+                   "data cable, or pair it without a cable."))
 
     def device_text(self):
         _, _, color, text = self.device_status()

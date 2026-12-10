@@ -14,6 +14,7 @@ All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https:
 ### Changed
 - **Set up buttons** (`T`, Thor view) now also learns A, B, X, Y, L1, R1, L3 and R3, not only Home, Back, AYN, Select and Start: a console or firmware that sends other codes (or swaps A/B) lights the right buttons. `Backspace` during the setup brings back the default buttons.
 - **Set up buttons is easier to find**: new key `F7`, which works even with *Control from the PC* on (`T` went to the console then, so nothing happened), and a *Set up buttons* entry in the toolbar's *More* list in Thor view.
+- **Help when no console is found**: the menu now says *Allow USB debugging on the console* while the console waits for its "Allow USB debugging?" answer, and the *No console found* help tells how to turn on USB debugging. The READMEs open with a *Before you start* section (developer options, USB debugging, the prompt, data cable, what to try when nothing is found).
 - README: a *Gamepad keys* section explains how to give any key to any button.
 
 ## [0.10.0] - 2026-12-09
