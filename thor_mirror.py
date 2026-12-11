@@ -193,6 +193,18 @@ def list_devices():
     return devices
 
 
+def usb_waiting():
+    """State of a device on USB that is not ready yet ('unauthorized': the
+    console still shows "Allow USB debugging?"), or None."""
+    try:
+        for serial, state in list_devices():
+            if state != "device" and not is_network_serial(serial):
+                return state
+    except Exception:
+        pass
+    return None
+
+
 def is_network_serial(serial):
     return ":" in serial or "_adb-tls" in serial
 
@@ -1066,6 +1078,9 @@ def parse_pad_devices(text):
         if current is None:
             continue
         current["text"] += line + "\n"
+        named = re.search(r'name:\s+"([^"]*)"', line)
+        if named and "name" not in current:
+            current["name"] = named.group(1)
         for axis, _value, low, high in PAD_RANGE.findall(line):
             current["ranges"][axis] = (int(low), int(high))
     for device in devices.values():
@@ -1094,6 +1109,12 @@ EVDEV_ABS = {"ABS_X": 0, "ABS_Y": 1, "ABS_Z": 2, "ABS_RX": 3, "ABS_RY": 4, "ABS_
 # Y (left) = BTN_NORTH/0x133.
 PAD_EVDEV_KEYS = {"a": 0x131, "b": 0x130, "x": 0x134, "y": 0x133, "l1": 0x136,
                   "r1": 0x137, "l3": 0x13d, "r3": 0x13e, "start": 0x13b, "select": 0x13a}
+# The AYN Thor's gamepad has two modes (in the console's settings). The codes
+# above are its "Xbox" mode. In "Standard" mode each button sends the code of
+# its own letter (A = BTN_A...), so A / B and X / Y come out crossed.
+PAD_EVDEV_STANDARD = {**PAD_EVDEV_KEYS, "a": 0x130, "b": 0x131, "x": 0x133, "y": 0x134}
+FACE_SWAP = {"south": "east", "east": "south", "north": "west", "west": "north"}
+FACE_MODES = {"xbox": "Xbox mode", "standard": "Standard mode"}
 
 
 def find_gamepad(serial):
@@ -1115,9 +1136,10 @@ class PadWatcher:
     """Reads the console's buttons and sticks with getevent (background thread).
     The main thread reads .pressed, .sticks, .triggers and .ripples."""
 
-    def __init__(self, serial, custom=None):
+    def __init__(self, serial, custom=None, standard=False):
         self.serial = serial
         self.custom = dict(custom or {})    # codes taught with "Set up buttons"
+        self.standard = standard            # the console's gamepad in "Standard" mode
         self.learner = None                 # set while teaching: gets (device, code)
         self.proc = None
         self.alive = True
@@ -1136,7 +1158,8 @@ class PadWatcher:
         try:
             self.devices = parse_pad_devices(
                 adb("-s", self.serial, "shell", "getevent -lp", timeout=10))
-            pads = [path for path, d in self.devices.items() if d["gamepad"]]
+            pads = [f"{path} ({d.get('name', '?')})" for path, d in self.devices.items()
+                    if d["gamepad"]]
             log(f"Buttons: gamepad devices {pads or 'not found'}")
             # -tt: a terminal on the console side, so each event comes at once
             # instead of waiting in a buffer.
@@ -1171,8 +1194,10 @@ class PadWatcher:
             name = self.custom.get(f"{device} {code}") or self.custom.get(code)
             if name is None:
                 name = PAD_KEYS.get(code)
-            if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
-                name = PAD_CODES.get(int(code, 16))
+                if name is None and re.fullmatch(r"[0-9a-f]{4}", code):
+                    name = PAD_CODES.get(int(code, 16))
+                if self.standard:
+                    name = FACE_SWAP.get(name, name)
             if name is None:
                 if code not in self.unknown:
                     self.unknown.add(code)
@@ -1289,7 +1314,19 @@ TEACH_STEPS = [
     ("menu", "the AYN button (bottom middle)"),
     ("select", "SELECT (small button, top left)"),
     ("start", "START (small button, top right)"),
+    # the gamepad's own buttons, for a firmware or a setting that swaps them
+    # (the D-pad, the sticks and L2 / R2 are read from the gamepad's axes)
+    ("east", "A (right face button)"),
+    ("south", "B (bottom face button)"),
+    ("north", "X (top face button)"),
+    ("west", "Y (left face button)"),
+    ("l1", "L1 (left shoulder)"),
+    ("r1", "R1 (right shoulder)"),
+    ("l3", "L3 (press the left stick)"),
+    ("r3", "R3 (press the right stick)"),
 ]
+# where to circle a step's button in the view, when it is drawn under another name
+TEACH_PLACE = {"l3": "lstick", "r3": "rstick"}
 
 
 def thor_controls(g):
@@ -1963,7 +2000,6 @@ FR = {
     "Buttons saved: try them!": "Boutons enregistrés : essaie-les !",
     "Set up buttons {step}/{total}: press {where} on the console":
         "Réglage {step}/{total} : appuie sur {where} sur la console",
-    "Space: skip this one     Esc: cancel": "Espace : passer     Échap : annuler",
     "Something went wrong. Report it on GitHub (menu > Report a bug).":
         "Un problème est survenu. Signale-le sur GitHub (menu > Signaler un bug).",
     "Click anywhere to close this help.": "Clique n'importe où pour fermer l'aide.",
@@ -2034,11 +2070,39 @@ FR = {
     "the AYN button (bottom middle)": "le bouton AYN (en bas au milieu)",
     "SELECT (small button, top left)": "SELECT (petit bouton, en haut à gauche)",
     "START (small button, top right)": "START (petit bouton, en haut à droite)",
+    "A (right face button)": "A (bouton de droite)",
+    "B (bottom face button)": "B (bouton du bas)",
+    "X (top face button)": "X (bouton du haut)",
+    "Y (left face button)": "Y (bouton de gauche)",
+    "L1 (left shoulder)": "L1 (gâchette haute gauche)",
+    "R1 (right shoulder)": "R1 (gâchette haute droite)",
+    "L3 (press the left stick)": "L3 (enfonce le stick gauche)",
+    "R3 (press the right stick)": "R3 (enfonce le stick droit)",
+    "Space: skip this one     Backspace: default buttons     Esc: cancel":
+        "Espace : passer     Retour arrière : boutons par défaut     Échap : annuler",
+    "Buttons back to default": "Boutons remis par défaut",
+    "Console gamepad": "Manette de la console",
+    "Xbox mode": "Mode Xbox",
+    "Standard mode": "Mode standard",
+    "Console gamepad: {mode}": "Manette de la console : {mode}",
     # 0.10: lighter menu, captures, updates
     "Connected by USB": "Branchée en USB",
     "{name} on Wi-Fi": "{name} en Wi-Fi",
     "Wi-Fi ({ip})": "Wi-Fi ({ip})",
     "No console found": "Aucune console trouvée",
+    "No console found. On the console: Settings > About > tap Build number 7 times, then "
+    "Developer options > USB debugging. Plug it in with a data cable, or pair it without "
+    "a cable.":
+        "Aucune console trouvée. Sur la console : Paramètres > À propos > appuie 7 fois sur "
+        "Numéro de build, puis Options pour les développeurs > Débogage USB. Branche-la avec "
+        "un câble de données, ou associe-la sans câble.",
+    "Allow USB debugging on the console": "Autorise le débogage USB sur la console",
+    "On the console's screen: tick \"Always allow from this computer\", then tap Allow.":
+        "Sur l'écran de la console : coche « Toujours autoriser sur cet ordinateur », "
+        "puis touche Autoriser.",
+    "Console not ready on USB": "Console pas prête en USB",
+    "Unplug and plug the cable again, then allow USB debugging on the console.":
+        "Débranche et rebranche le câble, puis autorise le débogage USB sur la console.",
     "Enter / Space": "Entrée / Espace",
     "Pair the console over Wi-Fi with a 6-digit code (once).":
         "Associer la console en Wi-Fi avec un code à 6 chiffres (une seule fois).",
@@ -2081,6 +2145,8 @@ FR = {
     "Click a button, then press the key you want. Esc: cancel.":
         "Clique sur un bouton, puis appuie sur la touche voulue. Échap : annuler.",
     "Press a key...": "Appuie sur une touche...",
+    "{key} is used by Thor Mirror: choose another key":
+        "{key} est utilisée par Thor Mirror : choisis une autre touche",
     "Done": "Terminé",
     "Reset": "Par défaut",
     "Set them all": "Tout régler à la suite",
@@ -2134,7 +2200,7 @@ HELP = {
         "R                 console at 60 Hz / 120 Hz  (control off)",
         "O                 console screen: on / dark / off  (control off)",
         "F                 corner info: link, quality, pictures per second",
-        "T                 Thor view: set up the small buttons  (control off)",
+        "F7  or  T         Thor view: set up the console's buttons  (T: control off)",
         "F9                screenshot   (Videos\\Thor Mirror)",
         "F10               start / stop a video recording (with sound)",
         "F8                apps of the console: open a game",
@@ -2161,7 +2227,7 @@ HELP = {
         "R                 console à 60 Hz / 120 Hz  (contrôle désactivé)",
         "O                 écran de la console : allumé / sombre / éteint",
         "F                 infos dans le coin : liaison, qualité, images/s",
-        "T                 vue Thor : régler les petits boutons",
+        "F7  ou  T         vue Thor : régler les boutons de la console",
         "F9                capture d'écran   (Vidéos\\Thor Mirror)",
         "F10               démarrer / arrêter une vidéo (avec le son)",
         "F8                applis de la console : ouvrir un jeu",
@@ -2442,6 +2508,9 @@ PAD_ACTIONS = [
 PAD_ANDROID_KEYS = {name: code for name, _, code, _ in PAD_ACTIONS}
 PAD_DEFAULTS = {name: scan for name, _, _, scan in PAD_ACTIONS}
 PAD_LABELS = {name: label for name, label, _, _ in PAD_ACTIONS}
+# keys Thor Mirror keeps for itself (they never reach the console)
+PAD_RESERVED = (pygame.K_ESCAPE, pygame.K_F6, pygame.K_F7, pygame.K_F8, pygame.K_F9, pygame.K_F10,
+                pygame.K_F11)
 
 # Names of keys by scancode (USB HID numbers), as on a QWERTY keyboard
 SCAN_NAMES = {**{4 + i: chr(65 + i) for i in range(26)},
@@ -3007,6 +3076,9 @@ class Mirror:
             else args.control == "on"
         # The console's refresh rate while mirroring: 60 Hz (cooler, default)
         # or 120 Hz. The console's own setting comes back at the end.
+        self.face_mode = self.settings.get("face_buttons", "xbox")
+        if self.face_mode not in FACE_MODES:
+            self.face_mode = "xbox"
         self.refresh = self.settings.get("refresh", 60)
         if self.refresh not in (60, 120):
             self.refresh = 60
@@ -3039,6 +3111,7 @@ class Mirror:
         self.fullscreen = False
         self.usb = None                 # serial seen over USB by the watcher
         self.usb_checked = False
+        self.usb_waiting = None         # a console on USB not allowed yet
         self.connecting = False
         self.pending = None
         self.started_at = 0.0
@@ -3086,6 +3159,12 @@ class Mirror:
         self.pad_mode = bool(self.settings.get("pad_mode", False))
         self.pad_keys = dict(PAD_DEFAULTS)
         saved_keys = self.settings.get("pad_keys")
+        if isinstance(saved_keys, dict) and saved_keys \
+                and all(isinstance(v, str) for v in saved_keys.values()):
+            # up to 0.10.0, "Set up buttons" saved its codes under "pad_keys" too
+            # (and the gamepad keys then wrote over them): move them to their own place
+            self.settings.setdefault("thor_buttons", saved_keys)
+            saved_keys = None
         if isinstance(saved_keys, dict):
             for name, scan in saved_keys.items():
                 if name in PAD_DEFAULTS and isinstance(scan, int):
@@ -3167,6 +3246,7 @@ class Mirror:
                     sound=self.sound, control=self.control, show_more=self.show_more,
                     pad_mode=self.pad_mode, pad_keys=self.pad_keys, pad_names=self.pad_names,
                     console_screen=self.console_screen, refresh=self.refresh, lang=LANG,
+                    face_buttons=self.face_mode,
                     sizes={k: list(v) for k, v in self.known_sizes.items()})
         data.pop("show_fps", None)
         data.pop("screen_off", None)
@@ -3202,6 +3282,10 @@ class Mirror:
         last_wifi = 0.0
         while True:
             usb = find_usb(self.args.serial)
+            waiting = None if usb else usb_waiting()
+            if waiting != self.usb_waiting:
+                self.usb_waiting = waiting
+                self.dirty = True
             if usb != self.usb or not self.usb_checked:
                 self.usb = usb
                 self.usb_checked = True
@@ -3724,8 +3808,9 @@ class Mirror:
         def trigger(axis_name, on):
             low, high = ranges[axis_name]
             return (3, EVDEV_ABS[axis_name], high if on else low)
-        if name in PAD_EVDEV_KEYS:
-            code = PAD_EVDEV_KEYS[name]
+        evdev_keys = PAD_EVDEV_STANDARD if self.face_mode == "standard" else PAD_EVDEV_KEYS
+        if name in evdev_keys:
+            code = evdev_keys[name]
             return [(1, code, 1 if down else 0)] if code in codes else None
         if name in ("up", "down", "left", "right"):
             if "ABS_HAT0X" in ranges and "ABS_HAT0Y" in ranges:
@@ -3786,6 +3871,9 @@ class Mirror:
             return
         if event.key == pygame.K_ESCAPE:
             self.pad_setup["wait"] = None
+        elif event.key in PAD_RESERVED:
+            self.toast(tr("{key} is used by Thor Mirror: choose another key").format(
+                key=pygame.key.name(event.key).upper()), 3)
         else:
             scan = event.scancode
             old = self.pad_keys.get(wait)
@@ -4386,12 +4474,22 @@ class Mirror:
             return ("wifi", tr("{name} on Wi-Fi").format(name=name), WIFI,
                     tr("{name} found on Wi-Fi ({ip}): ready, no cable or code needed.").format(
                         name=name, ip=ip))
+        if self.usb_waiting == "unauthorized":
+            return ("alert", tr("Allow USB debugging on the console"), ACCENT,
+                    tr("On the console's screen: tick \"Always allow from this computer\", "
+                       "then tap Allow."))
+        if self.usb_waiting:
+            return ("alert", tr("Console not ready on USB"), BAD,
+                    tr("Unplug and plug the cable again, then allow USB debugging "
+                       "on the console."))
         ip = self.args.ip or load_ip()
         if ip:
             return ("wifi", tr("Wi-Fi ({ip})").format(ip=ip), WIFI,
                     tr("Not on USB: Wi-Fi will be used ({ip}).").format(ip=ip))
         return ("alert", tr("No console found"), BAD,
-                tr("No console found. Plug it in by USB, or pair it without a cable."))
+                tr("No console found. On the console: Settings > About > tap Build number "
+                   "7 times, then Developer options > USB debugging. Plug it in with a "
+                   "data cable, or pair it without a cable."))
 
     def device_text(self):
         _, _, color, text = self.device_status()
@@ -5260,6 +5358,12 @@ class Mirror:
                        REFRESH_COLORS[60]),
                       ("120 Hz", lambda: self.set_refresh(120), self.refresh == 120,
                        REFRESH_COLORS[120])]
+            items.append((tr("Console gamepad"), None, False, None))
+            items += [(tr(label), (lambda m=m: self.set_face_mode(m)), self.face_mode == m, None)
+                      for m, label in FACE_MODES.items()]
+            if self.screen_choice == "both" and self.layout == "thor":
+                items.append((tr("Thor view"), None, False, None))
+                items.append((tr("Set up buttons") + "   F7", self.start_teach, False, None))
             return items
         if menu == "layout":
             return [(tr(name), (lambda c=c: self.choose_layout(c)), self.layout == c, None)
@@ -5742,7 +5846,8 @@ class Mirror:
             return
         if self.pad:
             self.pad.stop()
-        self.pad = PadWatcher(self.serial, self.settings.get("pad_keys"))
+        self.pad = PadWatcher(self.serial, self.settings.get("thor_buttons"),
+                              self.face_mode == "standard")
         if self.teach:
             self.pad.learner = self.on_learn
         self.pad_retry = time.monotonic() + 5
@@ -5752,7 +5857,7 @@ class Mirror:
             self.pad.stop()
             self.pad = None
 
-    # -- "Set up buttons": press each bottom button once ----------------------
+    # -- "Set up buttons": press each button once ------------------------------
 
     def start_teach(self):
         if not self.wants_pad():
@@ -5810,6 +5915,31 @@ class Mirror:
                 self.teach["until"] = 0.0
         self.dirty = True
 
+    def set_face_mode(self, mode):
+        """The console's gamepad mode, Xbox or Standard: A / B and X / Y swap."""
+        if mode == self.face_mode:
+            return
+        self.pad_release_all()
+        self.face_mode = mode
+        if self.pad:
+            self.pad.standard = mode == "standard"
+        self.save()
+        log(f"Console gamepad: {mode} mode")
+        self.toast(tr("Console gamepad: {mode}").format(mode=tr(FACE_MODES[mode])))
+        self.dirty = True
+
+    def reset_teach(self):
+        """Forget every taught button: back to the codes of the AYN Thor."""
+        with self.teach_lock:
+            self.teach = None
+        self.settings.pop("thor_buttons", None)
+        if self.pad:
+            self.pad.learner = None
+            self.pad.custom = {}
+        self.save()
+        log("Buttons: back to default")
+        self.toast("Buttons back to default")
+
     def cancel_teach(self):
         self.teach = None
         if self.pad:
@@ -5830,7 +5960,7 @@ class Mirror:
             for device, code in codes:
                 uses.setdefault(code, set()).add(name)
                 exact.setdefault((device, code), set()).add(name)
-        taught = {k: v for k, v in (self.settings.get("pad_keys") or {}).items()
+        taught = {k: v for k, v in (self.settings.get("thor_buttons") or {}).items()
                   if v not in found}
         for name, codes in found.items():
             # a button that also sends a code of another button: keep only
@@ -5840,8 +5970,8 @@ class Mirror:
                 # the same code from two buttons: tell them apart by device
                 key = f"{device} {code}" if len(uses[code]) > 1 else code
                 taught[key] = name
-        self.settings["pad_keys"] = taught
-        save_settings(self.settings)
+        self.settings["thor_buttons"] = taught
+        self.save()
         if self.pad:
             self.pad.custom = dict(taught)
         log(f"Buttons: saved {taught}")
@@ -5852,7 +5982,7 @@ class Mirror:
         if not teach or teach["step"] >= len(TEACH_STEPS):
             return
         name, where = TEACH_STEPS[teach["step"]]
-        control = controls.get(name)
+        control = controls.get(TEACH_PLACE.get(name, name))
         if control:
             kind, x, y, size, _ = control
             base_r = (size if isinstance(size, (int, float)) else max(size) / 2) * s
@@ -5869,7 +5999,8 @@ class Mirror:
         self.text_box(tr("Set up buttons {step}/{total}: press {where} on the console").format(
                           step=step, total=len(TEACH_STEPS), where=tr(where)),
                       win_w // 2, 90)
-        self.text_center(tr("Space: skip this one     Esc: cancel"), 130, self.small, TEXT)
+        self.text_center(tr("Space: skip this one     Backspace: default buttons     Esc: cancel"),
+                         130, self.small, TEXT)
 
     def pad_font(self, size):
         size = max(9, int(size))
@@ -6260,6 +6391,8 @@ class Mirror:
                     self.cancel_teach()
                 elif event.key == pygame.K_SPACE:
                     self.skip_teach_step()
+                elif event.key == pygame.K_BACKSPACE:
+                    self.reset_teach()
             elif event.type == pygame.KEYDOWN:
                 if self.forward_key(event, 0):
                     continue
@@ -6290,7 +6423,8 @@ class Mirror:
                         f"{'yes' if companion and companion.has_control() else 'no'})")
             return True
         if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE, pygame.K_F6,
-                                                    pygame.K_F8, pygame.K_F9, pygame.K_F10):
+                                                    pygame.K_F7, pygame.K_F8, pygame.K_F9,
+                                                    pygame.K_F10):
             return False
         if self.pad_mode:
             name = self.pad_by_scan().get(event.scancode)
@@ -6374,7 +6508,7 @@ class Mirror:
             self.set_quality(QUALITY_ORDER[digit])
         elif key == pygame.K_f:
             self.toggle_info()
-        elif key == pygame.K_t:
+        elif key in (pygame.K_t, pygame.K_F7):
             self.start_teach()
         elif key == pygame.K_o:
             self.next_console_screen()

@@ -2,6 +2,21 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- *Set up buttons* (Thor view) and *Gamepad keys* were saved under the same name in `settings.json`, so changing a gamepad key wiped the learned Thor buttons. The learned buttons now have their own place (`thor_buttons`); old settings are moved there by themselves.
+- *Gamepad keys*: `F6`–`F11` and `Esc` are kept by Thor Mirror and can no longer be given to a button (they never reached the console); a short message asks for another key.
+
+### Added
+- **Console gamepad: Xbox mode / Standard mode** (toolbar *More* list): the AYN Thor's gamepad can be set to *Standard* in the console's settings; A / B and X / Y then lit up crossed in the Thor view. With *Standard mode* they light up right, and the keyboard-as-gamepad presses the right buttons too. The gamepad's name is now written in `thor_mirror.log`.
+
+### Changed
+- **Set up buttons** (`T`, Thor view) now also learns A, B, X, Y, L1, R1, L3 and R3, not only Home, Back, AYN, Select and Start: a console or firmware that sends other codes (or swaps A/B) lights the right buttons. `Backspace` during the setup brings back the default buttons.
+- **Set up buttons is easier to find**: new key `F7`, which works even with *Control from the PC* on (`T` went to the console then, so nothing happened), and a *Set up buttons* entry in the toolbar's *More* list in Thor view.
+- **Help when no console is found**: the menu now says *Allow USB debugging on the console* while the console waits for its "Allow USB debugging?" answer, and the *No console found* help tells how to turn on USB debugging. The READMEs have a step-by-step *Before you start* guide, linked from the top (developer options with the 7 taps on *Build number*, USB debugging, *File transfer* mode, the "Allow USB debugging?" window with *Always allow*, data cable, what to try when nothing is found), with the menu names in English and French.
+- README: a *Gamepad keys* section explains how to give any key to any button.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

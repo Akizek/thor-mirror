@@ -24,6 +24,9 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
 > [!NOTE]
 > **Mainly tested on the AYN Thor** (Snapdragon 8 Gen 2, Android 13). Other Android devices should work but are not tested yet: [tell us how it goes](../../issues/new/choose).
 
+> [!IMPORTANT]
+> **First time?** Turn on **USB debugging** on the console first, or Thor Mirror finds nothing: [step-by-step guide](#before-you-start-turn-on-usb-debugging-once).
+
 <p align="center">
   <img src="docs/screenshots/en/home.png" width="32%" alt="The menu">
   <img src="docs/screenshots/en/thor-view.png" width="32%" alt="Mirroring both screens in Thor view">
@@ -56,6 +59,46 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
   <br><em>Thor view (illustration with simulated presses)</em>
 </p>
 
+## Before you start: turn on USB debugging (once)
+
+> [!IMPORTANT]
+> Thor Mirror talks to the console through Android's **USB debugging**. It is **off** on a new console, and Android hides it: without it, Thor Mirror shows **No console found**. Do these steps once, it takes 2 minutes. Menu names are given in English and, in brackets, in French.
+
+**Step 1: become a developer**
+1. On the console, open **Settings** (*Paramètres*).
+2. Scroll all the way down and tap **About device** (*À propos de l'appareil*). On some devices it is called *About phone* or *About tablet*.
+3. Find **Build number** (*Numéro de build*). It is often at the bottom of the page, sometimes inside *Software information*.
+4. Tap **Build number 7 times** in a row. After a few taps the console counts down ("You are now 3 steps away from being a developer").
+5. Type the console's PIN or pattern if it asks.
+6. The message **"You are now a developer!"** (*Vous êtes maintenant développeur !*) shows up. If it says "No need, you are already a developer", that's fine too.
+
+**Step 2: turn on USB debugging**
+1. Go back to **Settings** › **System** (*Système*) › **Developer options** (*Options pour les développeurs*). Can't find it? Type `developer` in the search bar at the top of Settings.
+2. Check that the switch at the top, **Use developer options** (*Utiliser les options pour les développeurs*), is **on**.
+3. Scroll down to the *Debugging* (*Débogage*) part and turn on **USB debugging** (*Débogage USB*).
+4. Tap **OK** on the warning.
+
+**Step 3: plug the console in**
+1. Plug the console into the PC with a USB **data** cable. Many cables only charge: if nothing happens at step 4, try another cable.
+2. Plug it into the PC directly (not through a hub or a front port that is loose).
+3. If the console shows a **"Use USB for"** (*Utiliser la connexion USB pour*) notification or window, choose **File transfer** (*Transfert de fichiers*). With *Charging only* some consoles hide the next window.
+
+**Step 4: allow the PC**
+1. Open Thor Mirror on the PC.
+2. On the console's screen, the window **"Allow USB debugging?"** (*Autoriser le débogage USB ?*) appears. Thor Mirror's menu says *Allow USB debugging on the console* while it waits.
+3. Tick **Always allow from this computer** (*Toujours autoriser sur cet ordinateur*), then tap **Allow** (*Autoriser*).
+4. Thor Mirror's menu now shows **Connected by USB**: you are ready, click **Start**.
+
+For Wi-Fi without a cable afterwards, see *No cable?* below (it uses *Wireless debugging* (*Débogage sans fil*), in the same *Developer options*).
+
+**Still "No console found"?**
+- No "Allow USB debugging?" window? Unplug and plug the cable again, and check that the console is unlocked (screen on).
+- In *Developer options*, tap **Revoke USB debugging authorizations** (*Révoquer les autorisations de débogage USB*), then unplug and plug again: the window comes back.
+- Turn *USB debugging* off and on again.
+- Try another cable or USB port (a data cable, not a charge-only one).
+- Close other tools that use adb (Android Studio, scrcpy, other mirroring apps) and restart Thor Mirror.
+- Still stuck? Click **Report a bug** in the menu and attach `thor_mirror.log`.
+
 ## Download
 
 1. Go to [**Releases**](../../releases) and download **`ThorMirror-Setup-v….exe`**.
@@ -74,7 +117,7 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 
 ### First time
 
-1. On the console, turn on **USB debugging**: *Settings › About* › tap *Build number* 7 times, then *Settings › Developer options › USB debugging*.
+1. On the console, turn on **USB debugging** (see [Before you start](#before-you-start-turn-on-usb-debugging-once)).
 2. Plug the console into the PC with a **USB data cable**.
 3. Double-click **`ThorMirror.exe`** and accept the prompt on the console.
 4. In the menu, choose the **screen**, **quality**, **sound** and **control**, then click **Start**.
@@ -105,10 +148,14 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 | `F` | Corner info: USB / Wi-Fi, quality, pictures per second |
 | `O` | Console screen: on › dark › off (control off) |
 | `R` | Console at 60 Hz › 120 Hz (control off) |
-| `T` | Thor view: set up the small buttons (control off) |
+| `F7` / `T` | Thor view: set up the console's buttons (`T` only with control off) |
 | `H` / `F1` | Help |
 
-With **Control: on**, the keyboard goes to the console, except `F6`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
+With **Control: on**, the keyboard goes to the console, except `F6`, `F7`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
+
+### Gamepad keys
+
+With *Keyboard: Gamepad* (`F6`), any key of the PC can press any button of the console. Open **More settings › Gamepad keys...**, click a button (A, L1, Start, left stick up...), then press the key you want. A key already used by another button swaps with it. **Set them all** asks every button in a row, **Reset** brings the default keys back. The keys are saved in `settings.json` on each PC, so a friend sets up their own keys on their own PC. `F6`–`F11` and `Esc` stay with Thor Mirror.
 
 ### Clipboard
 
@@ -148,7 +195,7 @@ Some apps forbid capturing their sound: they stay silent on the PC.
 
 | Problem | Try |
 |---|---|
-| "Device not found" | Plug it in by USB with a **data** cable and accept the USB debugging prompt on the console. |
+| "No console found" / "Device not found" | Turn on USB debugging and accept the prompt on the console: see [Before you start](#before-you-start-turn-on-usb-debugging-once). Use a **data** cable. |
 | Nothing over Wi-Fi | After the console restarts, plug it in by USB once. Check that both are on the same network. |
 | Choppy picture | Choose *Smooth* or *Balanced* and use USB. Press `F` to see the frame rate (it is low on a still screen: that is normal). |
 | No sound on the PC | Check that `thor-mirror-server.jar` is next to `ThorMirror.exe`. Some apps block sound capture. |
@@ -175,7 +222,9 @@ Add them after `ThorMirror.exe` in a shortcut (*right click › Properties › T
 
 With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror draws the console like the AYN Thor and reads its buttons live with Android's `getevent` tool (no extra install): X/Y/A/B in their colours, the D-pad, both sticks with their light rings, L1/R1 in front and L2/R2 behind, Select / Start at the top corners of the bottom screen, Home / Back at its bottom corners and the AYN button at the bottom in the middle. Pressed buttons light up with a ripple, the sticks move and the analog triggers fill up. It works over USB and Wi-Fi.
 
-**Set up buttons:** if a small button lights up in the wrong place (another firmware can send other codes), click **Set up buttons** at the top of the window (or press `T`) and press each button when it is circled in gold. Thor Mirror remembers them (`Space` skips a button, `Esc` cancels).
+**Set up buttons:** if a button lights up in the wrong place or not at all (another firmware or console can send other codes), choose **Set up buttons** in the toolbar (*Both screens* or *More* list) or press `F7` and press each button when it is circled in gold: Home, Back, the AYN button, Select, Start, then A, B, X, Y, L1, R1, L3 and R3. Thor Mirror remembers them (`Space` skips a button, `Backspace` goes back to the default buttons, `Esc` cancels). The D-pad, the sticks and L2 / R2 are read from the gamepad's axes and need no setup.
+
+**Console gamepad: Xbox mode / Standard mode:** the AYN Thor's gamepad has two modes in its own settings. Thor Mirror expects *Xbox mode*. If the console is in *Standard* mode, A and B (and X and Y) light up crossed: choose **Standard mode** in the toolbar's *More* list. Keyboard as a gamepad follows the same choice.
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 
