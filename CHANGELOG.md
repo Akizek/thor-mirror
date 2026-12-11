@@ -2,9 +2,10 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.10.1] - 2026-12-11
 
 ### Fixed
+- **Wi-Fi: the console is found again when its address changed**, or when the PC doesn't see adb's own network announcements. When the usual ways find nothing, Thor Mirror now looks for the console itself: its own mDNS question (the console's name holds its serial number), then the last known address (port 5555, then the Wireless debugging ports, only when you click *Start*), then every address of the PC's network on port 5555. The console is recognised by its serial number (`ro.serialno`, saved in `device_id.txt` at each connection), not by its MAC address (Android changes it). While it searches, the screen says *Looking for the console on the Wi-Fi...*; if nothing is found it now says to turn on *Wireless debugging*. Each step is written in `thor_mirror.log`.
 - *Set up buttons* (Thor view) and *Gamepad keys* were saved under the same name in `settings.json`, so changing a gamepad key wiped the learned Thor buttons. The learned buttons now have their own place (`thor_buttons`); old settings are moved there by themselves.
 - *Gamepad keys*: `F6`–`F11` and `Esc` are kept by Thor Mirror and can no longer be given to a button (they never reached the console); a short message asks for another key.
 
