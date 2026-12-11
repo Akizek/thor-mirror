@@ -180,7 +180,7 @@ Certaines applis interdisent la capture de leur son : elles restent muettes sur 
 | Problème | Essaie |
 |---|---|
 | « No console found » / « Device not found » | Active le débogage USB et accepte la demande sur la console : voir [Avant de commencer](#avant-de-commencer--activer-le-débogage-usb-une-seule-fois). Utilise un câble **de données**. |
-| Rien en Wi-Fi | Après un redémarrage de la console, branche-la une fois en USB. Vérifie que les deux sont sur le même réseau. |
+| Rien en Wi-Fi | Coupe le **VPN** du PC s'il y en a un (ou autorise l'accès au réseau local dans le VPN). Après un redémarrage de la console, branche-la une fois en USB, ou active le *Débogage sans fil*. Vérifie que les deux sont sur le même réseau. |
 | Image saccadée | Choisis *Smooth* ou *Balanced* et passe en USB. L'indicateur (`F`) affiche les images par seconde (peu sur un écran immobile : c'est normal). |
 | Pas de son sur le PC | Vérifie que `thor-mirror-server.jar` est à côté de `ThorMirror.exe`. Certaines applis bloquent la capture. |
 | Fenêtre trop grande ou floue | Supprime `settings.json` à côté de l'application. |

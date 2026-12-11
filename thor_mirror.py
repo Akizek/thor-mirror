@@ -416,6 +416,31 @@ def local_networks():
     return sorted(home or private)[:2]
 
 
+def vpn_suspected():
+    """True when the PC seems to be on a VPN: its way out to the internet
+    does not go through its home network address, or it has a VPN-looking
+    address (10.x, 100.64-127.x) beside a 192.168.x one. A VPN often hides
+    the home network, so the console can't be found on the Wi-Fi."""
+    import socket
+    addresses, route = set(), None
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("8.8.8.8", 53))
+        route = probe.getsockname()[0]
+        probe.close()
+    except OSError:
+        pass
+    try:
+        addresses = {i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        pass
+    if route:
+        addresses.add(route)
+    home = any(a.startswith("192.168.") and not a.startswith("192.168.56.") for a in addresses)
+    vpn_like = [a for a in addresses if re.match(r"(10\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)", a)]
+    return bool(home and (vpn_like or (route and not route.startswith("192.168."))))
+
+
 SEARCH_LOCK = threading.Lock()          # one Wi-Fi search at a time
 
 
@@ -2231,6 +2256,10 @@ FR = {
     "on the console (same Wi-Fi as the PC).":
         "Console introuvable sur le Wi-Fi. Branche-la une fois en USB, ou active le Débogage "
         "sans fil sur la console (même Wi-Fi que le PC).",
+    "Console not found on the Wi-Fi. A VPN seems to be on: turn it off, or allow local "
+    "network access in the VPN.":
+        "Console introuvable sur le Wi-Fi. Un VPN semble actif : coupe-le, ou autorise "
+        "l'accès au réseau local dans le VPN.",
     "Looking for the console on the Wi-Fi...": "Recherche de la console sur le Wi-Fi...",
     "Connecting...": "Connexion...",
     "screen dark": "écran sombre",
@@ -3640,8 +3669,13 @@ class Mirror:
                 self.pending = (target, "wifi", self.plan_for(target, choice), choice)
                 return
             self.wifi_misses += 1
-            self.status = ("Console not found on the Wi-Fi. Plug it in by USB once, or turn "
-                           "on Wireless debugging on the console (same Wi-Fi as the PC).")
+            if vpn_suspected():
+                log("Wi-Fi search: a VPN seems to be on")
+                self.status = ("Console not found on the Wi-Fi. A VPN seems to be on: turn it "
+                               "off, or allow local network access in the VPN.")
+            else:
+                self.status = ("Console not found on the Wi-Fi. Plug it in by USB once, or turn "
+                               "on Wireless debugging on the console (same Wi-Fi as the PC).")
             self.need_connect = True
             self.dirty = True
             self.next_try = time.monotonic() + 5
