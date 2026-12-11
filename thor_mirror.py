@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -267,26 +267,15 @@ def connect_wifi(fixed_ip=None, deep=False, ports=False):
         if state == "device" and is_network_serial(serial):
             return serial
     ip = fixed_ip or load_ip()
-    # Wireless debugging (Android 11+): the console announces its address
-    services = [address for _name, kind, address in mdns_services() if kind == "connect"]
-    services.sort(key=lambda address: not (ip and address.startswith(ip + ":")))
-    for target in services:
-        out = adb("connect", target, timeout=8)
-        if "connected to" in out and "failed" not in out and "cannot" not in out:
-            if adb("-s", target, "get-state", timeout=5).strip() == "device":
-                save_ip(target.split(":")[0])
-                return target
-    # adb over Wi-Fi turned on by Thor Mirror through USB (port 5555)
-    if ip:
-        target = f"{ip}:{WIFI_PORT}"
-        adb("disconnect", target, timeout=5)
-        if "connected to" in adb("connect", target, timeout=8):
-            if adb("-s", target, "get-state", timeout=5).strip() == "device":
-                return target
-    # not found the usual ways: Thor Mirror looks for it on the network itself
-    target = search_network(ip, deep=deep, ports=ports)
+    # one search at a time: the menu's search waits for nothing, Start waits
+    # for the menu's search to end
+    if not SEARCH_LOCK.acquire(timeout=15 if ports else 0):
+        return None
+    try:
+        target = search_network(ip, deep=deep, ports=ports)
+    finally:
+        SEARCH_LOCK.release()
     if target:
-        log(f"Wi-Fi search: found the console at {target}")
         save_ip(target.split(":")[0])
     return target
 
@@ -404,7 +393,9 @@ def mdns_query(service="_adb-tls-connect._tcp.local", wait=1.5):
 
 
 def local_networks():
-    """The PC's own IPv4 addresses on local networks (192.168.x.x...)."""
+    """The PC's own IPv4 addresses on its home network (192.168.x.x...).
+    VPN (10.x when a home address exists) and virtual machine networks
+    (VirtualBox 192.168.56.x) are left out: the console is not there."""
     import socket
     found = set()
     try:
@@ -419,15 +410,24 @@ def local_networks():
             found.add(info[4][0])
     except OSError:
         pass
-    return sorted(ip for ip in found if re.match(r"(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.", ip))
+    private = [ip for ip in found if re.match(r"(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.", ip)
+               and not ip.startswith(("192.168.56.", "192.168.99."))]
+    home = [ip for ip in private if ip.startswith("192.168.")]
+    return sorted(home or private)[:2]
 
 
-def open_ports(targets, timeout=0.35, workers=256):
-    """[(ip, port)] of the targets that accept a TCP connection."""
+SEARCH_LOCK = threading.Lock()          # one Wi-Fi search at a time
+
+
+def open_ports(targets, timeout=0.35, workers=256, stop=None):
+    """[(ip, port)] of the targets that accept a TCP connection.
+    stop: a threading.Event that ends the search early."""
     import socket
     from concurrent.futures import ThreadPoolExecutor
 
     def try_one(target):
+        if stop is not None and stop.is_set():
+            return None
         try:
             with socket.create_connection(target, timeout=timeout):
                 return target
@@ -437,66 +437,116 @@ def open_ports(targets, timeout=0.35, workers=256):
         return [t for t in pool.map(try_one, targets) if t]
 
 
-def try_connect(target, wanted_id=None):
+def try_connect(target, wanted_id=None, timeout=4):
     """adb connect to ip:port; True when it is the console (same serial number)."""
-    out = adb("connect", target, timeout=8)
+    out = adb("connect", target, timeout=timeout)
     if "connected to" not in out or "failed" in out or "cannot" in out:
         return False
-    if adb("-s", target, "get-state", timeout=5).strip() != "device":
-        adb("disconnect", target, timeout=5)
+    if adb("-s", target, "get-state", timeout=3).strip() != "device":
+        adb("disconnect", target, timeout=3)
         return False
     if wanted_id:
-        serial = adb("-s", target, "shell", "getprop ro.serialno", timeout=5).strip()
+        serial = adb("-s", target, "shell", "getprop ro.serialno", timeout=4).strip()
         if serial and serial != wanted_id:
             log(f"Wi-Fi search: {target} is another device ({serial})")
-            adb("disconnect", target, timeout=5)
+            adb("disconnect", target, timeout=3)
             return False
     return True
 
 
-def search_network(ip=None, deep=True, ports=False):
-    """Looks for the console on the network without adb's mDNS.
-    Returns "ip:port" connected with adb, or None. deep: also tries the
-    last address and the whole network on port 5555 (about a second);
-    ports: also scans the Wireless debugging ports of the last address
-    (a few seconds, only when the user clicks Start)."""
+def search_network(ip=None, deep=True, ports=False, limit=12.0):
+    """Looks for the console on the network, all the ways at the same time;
+    the first one that finds it wins. Returns "ip:port" connected with adb,
+    or None after 'limit' seconds at most.
+      always: adb's mDNS, our own mDNS question, the last address on 5555;
+      deep:   the whole network of the PC on port 5555 (about a second);
+      ports:  the Wireless debugging ports of the last address (when the
+              user clicks Start; a few seconds)."""
     wanted = load_console_id()
-    # 1. our own mDNS question: the name holds the console's serial number
-    answers = mdns_query()
-    answers.sort(key=lambda a: not (wanted and wanted in a[0]))
-    for name, address in answers:
-        if wanted and wanted not in name and len(answers) > 1:
-            continue
-        log(f"Wi-Fi search: {name} announces {address}")
-        if try_connect(address, wanted):
-            return address
-    if not deep:
-        return None
     started = time.monotonic()
-    # 2. the last known address: adb over Wi-Fi (5555), then Wireless debugging
-    if ip:
-        for _, port in open_ports([(ip, WIFI_PORT)]):
-            if try_connect(f"{ip}:{port}", wanted):
-                return f"{ip}:{port}"
-        found = open_ports([(ip, p) for p in SCAN_PORTS], timeout=0.25, workers=800) \
-            if ports else []
-        if ports:
-            log(f"Wi-Fi search: {ip} answers on {[p for _, p in found][:10]} "
-                f"({time.monotonic() - started:.1f} s)")
-        for _, port in found[:6]:
-            if try_connect(f"{ip}:{port}", wanted):
-                return f"{ip}:{port}"
-    # 3. the whole network on port 5555
-    for mine in local_networks():
-        base = mine.rsplit(".", 1)[0]
-        hosts = [(f"{base}.{n}", WIFI_PORT) for n in range(1, 255) if f"{base}.{n}" != mine]
-        found = open_ports(hosts)
-        log(f"Wi-Fi search: {base}.0/24 port {WIFI_PORT}: {[h for h, _ in found] or 'nothing'} "
+    found = threading.Event()
+    result = []
+    lock = threading.Lock()
+
+    def attempt(target, how):
+        if found.is_set():
+            return
+        if try_connect(target, wanted):
+            with lock:
+                if not found.is_set():
+                    result.append(target)
+                    found.set()
+                    log(f"Wi-Fi search: found by {how} at {target} "
+                        f"({time.monotonic() - started:.1f} s)")
+                    return
+            adb("disconnect", target, timeout=3)   # another way was quicker
+
+    def by_adb_mdns():
+        services = [a for _n, kind, a in mdns_services() if kind == "connect"]
+        services.sort(key=lambda a: not (ip and a.startswith(ip + ":")))
+        log(f"Wi-Fi search: adb mDNS {services or 'nothing'}")
+        for address in services:
+            attempt(address, "adb mDNS")
+
+    def by_own_mdns():
+        answers = mdns_query()
+        log(f"Wi-Fi search: own mDNS {answers or 'nothing'}")
+        answers.sort(key=lambda a: not (wanted and wanted in a[0]))
+        for name, address in answers:
+            if wanted and wanted not in name and len(answers) > 1:
+                continue
+            attempt(address, "mDNS")
+
+    def by_last_address():
+        for host, port in open_ports([(ip, WIFI_PORT)], timeout=0.8):
+            attempt(f"{host}:{port}", "last address")
+
+    def by_network():
+        for mine in local_networks():
+            base = mine.rsplit(".", 1)[0]
+            hosts = [(f"{base}.{n}", WIFI_PORT) for n in range(1, 255) if f"{base}.{n}" != mine]
+            open_hosts = open_ports(hosts, timeout=0.5, stop=found)
+            log(f"Wi-Fi search: {base}.0/24 port {WIFI_PORT}: "
+                f"{[h for h, _ in open_hosts] or 'nothing'}")
+            for host, port in open_hosts:
+                attempt(f"{host}:{port}", "network scan")
+
+    def by_ports():
+        open_list = open_ports([(ip, p) for p in SCAN_PORTS], timeout=0.25, workers=800,
+                               stop=found)
+        if found.is_set():
+            return
+        log(f"Wi-Fi search: {ip} answers on {[p for _, p in open_list][:10]} "
             f"({time.monotonic() - started:.1f} s)")
-        for host, port in found:
-            if try_connect(f"{host}:{port}", wanted):
-                return f"{host}:{port}"
-    return None
+        for _, port in open_list[:3]:
+            attempt(f"{ip}:{port}", "port scan")
+
+    jobs = [by_adb_mdns, by_own_mdns]
+    if ip:
+        jobs.append(by_last_address)
+    if deep:
+        jobs.append(by_network)
+    if ports and ip:
+        jobs.append(by_ports)
+    threads = []
+    for job in jobs:
+        def run(job=job):
+            try:
+                job()
+            except Exception as exc:
+                log(f"Wi-Fi search: {job.__name__}: {exc}")
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        threads.append(thread)
+    end = started + limit
+    while not found.is_set() and time.monotonic() < end \
+            and any(t.is_alive() for t in threads):
+        found.wait(0.1)
+    if not result:
+        found.set()                     # the searches still running stop
+        log(f"Wi-Fi search: nothing after {time.monotonic() - started:.1f} s")
+        return None
+    return result[0]
 
 
 REFRESH_KEYS = ("peak_refresh_rate", "min_refresh_rate")
@@ -2177,10 +2227,10 @@ FR = {
     "Esc: back to the menu": "Échap : retour au menu",
     "Console not found. Plug it in by USB (once after each restart of the console, for Wi-Fi).":
         "Console introuvable. Branche-la en USB (une fois après chaque redémarrage, pour le Wi-Fi).",
-    "Console not found. Turn on Wireless debugging on the console (same Wi-Fi as the PC), "
-    "or plug it in by USB.":
-        "Console introuvable. Active le Débogage sans fil sur la console (même Wi-Fi que le "
-        "PC), ou branche-la en USB.",
+    "Console not found on the Wi-Fi. Plug it in by USB once, or turn on Wireless debugging "
+    "on the console (same Wi-Fi as the PC).":
+        "Console introuvable sur le Wi-Fi. Branche-la une fois en USB, ou active le Débogage "
+        "sans fil sur la console (même Wi-Fi que le PC).",
     "Looking for the console on the Wi-Fi...": "Recherche de la console sur le Wi-Fi...",
     "Connecting...": "Connexion...",
     "screen dark": "écran sombre",
@@ -3332,6 +3382,7 @@ class Mirror:
         self.usb_checked = False
         self.usb_waiting = None         # a console on USB not allowed yet
         self.last_deep_search = 0.0     # last network scan for the console
+        self.wifi_misses = 0            # Wi-Fi searches in a row that found nothing
         self.connecting = False
         self.pending = None
         self.started_at = 0.0
@@ -3566,25 +3617,34 @@ class Mirror:
         try:
             usb = find_usb(args.serial)
             if usb:
+                self.status = ""
+                self.wifi_misses = 0
                 self.set_stage("prepare")
                 prepare_usb(usb, args.ip)
                 usb = find_usb(args.serial) or usb
                 self.pending = (usb, "usb", self.plan_for(usb, choice), choice)
                 return
-            self.status = "Looking for the console on the Wi-Fi..."
-            self.dirty = True
-            target = connect_wifi(args.ip, deep=True, ports=True)
+            # the first try searches everywhere (about 12 s at most); then
+            # only the quick ways every few seconds, the message stays
+            first = self.wifi_misses == 0
+            if first:
+                self.status = "Looking for the console on the Wi-Fi..."
+                self.dirty = True
+            target = connect_wifi(args.ip, deep=first or self.wifi_misses % 6 == 0,
+                                  ports=first)
             if target:
+                self.wifi_misses = 0
                 self.status = ""
                 save_console_id(target)
                 self.set_stage("prepare")
                 self.pending = (target, "wifi", self.plan_for(target, choice), choice)
                 return
-            self.status = ("Console not found. Turn on Wireless debugging on the console "
-                           "(same Wi-Fi as the PC), or plug it in by USB.")
+            self.wifi_misses += 1
+            self.status = ("Console not found on the Wi-Fi. Plug it in by USB once, or turn "
+                           "on Wireless debugging on the console (same Wi-Fi as the PC).")
             self.need_connect = True
             self.dirty = True
-            self.next_try = time.monotonic() + 3
+            self.next_try = time.monotonic() + 5
         except Exception as exc:
             log(f"Connection: {exc}")
             self.need_connect = True
@@ -3873,6 +3933,7 @@ class Mirror:
         self.views = []
         self.anim.forget(("box",))
         self.quick_fails = 0
+        self.wifi_misses = 0
         self.next_try = 0
         self.need_connect = True
         self.status = ""

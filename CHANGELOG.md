@@ -2,6 +2,12 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.10.2] - 2026-12-11
+
+### Fixed
+- **Wi-Fi search much quicker and never endless**: all the ways to find the console now run at the same time (adb's mDNS, Thor Mirror's own mDNS question, the last address, the PC's network, the Wireless debugging ports) and the first that finds it wins; the whole search stops after 12 s at most. Only one search runs at a time (the menu's and *Start*'s searches used to run together and slow each other down). After a search that found nothing, the message stays (*Plug it in by USB once, or turn on Wireless debugging*) and only the quick ways are tried again every 5 s.
+- The network search no longer looks into VPN and virtual machine networks (VirtualBox `192.168.56.x`), where a VPN box answered on port 5555.
+
 ## [0.10.1] - 2026-12-11
 
 ### Fixed
