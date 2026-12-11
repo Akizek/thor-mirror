@@ -196,7 +196,7 @@ Some apps forbid capturing their sound: they stay silent on the PC.
 | Problem | Try |
 |---|---|
 | "No console found" / "Device not found" | Turn on USB debugging and accept the prompt on the console: see [Before you start](#before-you-start-turn-on-usb-debugging-once). Use a **data** cable. |
-| Nothing over Wi-Fi | After the console restarts, plug it in by USB once. Check that both are on the same network. |
+| Nothing over Wi-Fi | Turn off any **VPN** on the PC (or allow local network access in it). After the console restarts, plug it in by USB once, or turn on *Wireless debugging*. Check that both are on the same network. |
 | Choppy picture | Choose *Smooth* or *Balanced* and use USB. Press `F` to see the frame rate (it is low on a still screen: that is normal). |
 | No sound on the PC | Check that `thor-mirror-server.jar` is next to `ThorMirror.exe`. Some apps block sound capture. |
 | Window too big or blurry | Delete `settings.json` next to the app. |
