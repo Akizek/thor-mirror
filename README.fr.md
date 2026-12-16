@@ -44,6 +44,7 @@ Thor Mirror est une petite application Windows avec son propre menu. Elle affich
 | 🧊 **60 Hz ou 120 Hz** | La console tourne à 60 Hz pendant le miroir (par défaut) et chauffe beaucoup moins, ou à 120 Hz pour l'image la plus fluide. Modifiable à tout moment ; son réglage revient à la fin. |
 | 📸 **Captures et vidéos** | `F9` enregistre une capture à la taille réelle de l'écran, `F10` démarre / arrête une vidéo (.mp4 avec le son de la console, image en qualité d'origine, presque sans effort en plus). Dans `Vidéos\Thor Mirror`. |
 | 🎮 **Applis et clavier-manette** | `F8` affiche les jeux et applis de la console (avec leurs icônes) et en ouvre un sur l'écran du haut ou du bas. `F6` transforme le clavier en manette (stick ZQSD/WASD, flèches = croix...), chaque touche se change. |
+| 📁 **Transfert de fichiers** | `F12` (ou *Fichiers* dans la barre) : envoyer des fichiers du PC vers la console (sélecteur de fichiers de Windows, dans *Download* ou le dossier ouvert), parcourir les dossiers de la console (mémoire interne, carte SD) et copier des fichiers ou des dossiers entiers sur le PC, avec une barre de progression. |
 | ⬆️ **Mises à jour intégrées** | Quand une nouvelle version sort, *Mettre à jour* la télécharge, la vérifie et l'installe, puis Thor Mirror se rouvre. Tes réglages restent. |
 | 🌍 **Anglais ou français** | Choisis la langue en haut du menu. |
 | 🎨 **Code couleur** | Vert = USB / frais / bon, bleu = Wi-Fi, doré = en cours ou ton choix, rouge = problème. |
@@ -134,6 +135,7 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 | `F9` | Capture d'écran (dans `Vidéos\Thor Mirror`) |
 | `F10` | Démarrer / arrêter une vidéo (avec le son) |
 | `F8` | Applis de la console : ouvrir un jeu |
+| `F12` | Fichiers : envoyer des fichiers sur la console, en récupérer |
 | `F6` | Clavier comme manette, oui / non |
 | `F11` / double-clic | Plein écran |
 | `Échap` | Quitter le plein écran, revenir au menu, ou fermer |
@@ -146,11 +148,20 @@ Thor Mirror te prévient dans son menu quand une nouvelle version sort sur GitHu
 | `F7` / `T` | Vue Thor : régler les boutons de la console (`T` seulement contrôle désactivé) |
 | `H` / `F1` | Aide |
 
-Avec le **contrôle activé**, le clavier va à la console, sauf `F6`, `F7`, `F8`, `F9`, `F10`, `F11` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
+Avec le **contrôle activé**, le clavier va à la console, sauf `F6`, `F7`, `F8`, `F9`, `F10`, `F11`, `F12` et `Échap`. `Ctrl+V` colle le presse-papiers du PC sur la console.
 
 ### Touches de la manette
 
-En mode *Clavier : manette* (`F6`), n'importe quelle touche du PC peut appuyer sur n'importe quel bouton de la console. Ouvre **More settings › Gamepad keys...**, clique sur un bouton (A, L1, Start, stick gauche haut...), puis appuie sur la touche voulue. Une touche déjà prise par un autre bouton échange sa place avec lui. **Set them all** demande tous les boutons à la suite, **Reset** remet les touches par défaut. Les touches sont gardées dans `settings.json` sur chaque PC : un ami règle ses propres touches sur son PC. `F6`–`F11` et `Échap` restent à Thor Mirror.
+En mode *Clavier : manette* (`F6`), n'importe quelle touche du PC peut appuyer sur n'importe quel bouton de la console. Ouvre **More settings › Gamepad keys...**, clique sur un bouton (A, L1, Start, stick gauche haut...), puis appuie sur la touche voulue. Une touche déjà prise par un autre bouton échange sa place avec lui. **Set them all** demande tous les boutons à la suite, **Reset** remet les touches par défaut. Les touches sont gardées dans `settings.json` sur chaque PC : un ami règle ses propres touches sur son PC. `F6`–`F12` et `Échap` restent à Thor Mirror.
+
+### Fichiers
+
+**`F12`** (ou **Fichiers** dans la barre, pendant le miroir) ouvre le panneau des fichiers :
+
+- **Envoyer des fichiers sur la console** : choisis un ou plusieurs fichiers sur le PC (sélecteur de fichiers de Windows). Ils vont dans le dossier affiché dans le panneau : *Download* (`/sdcard/Download`) au début, ou le dossier que tu as ouvert, par exemple le dossier des ROM d'un émulateur sur la carte SD.
+- **Récupérer des fichiers de la console** : ouvre un dossier (*Download*, *Mémoire interne*, *Carte SD*), puis clique sur un fichier, ou sur la flèche à droite d'un fichier ou d'un dossier, pour le copier sur le PC dans `Téléchargements\Thor Mirror` (*Dossier du PC* l'ouvre).
+- Chaque transfert a une barre de progression et sa vitesse, et peut être arrêté (✕). Ils passent l'un après l'autre, continuent quand le panneau est fermé (le bouton *Fichiers* affiche le %), et un fichier qui existe déjà n'est jamais écrasé : le nouveau reçoit ` (2)` dans son nom.
+- Les fichiers passent par le protocole de transfert d'adb (celui de `adb push` / `adb pull`), en USB ou en Wi-Fi. Pas de glisser-déposer.
 
 ### Presse-papiers
 
@@ -196,11 +207,12 @@ Avec **Both screens**, choisis la disposition **Thor view + buttons**. Thor Mirr
 
 Si un bouton de ta console ne s'allume pas, son nom est écrit dans `thor_mirror.log` : ouvre une issue avec, et il sera ajouté.
 
-## Limites (version 0.10)
+## Limites (version 0.11)
 
 - L'image vient de l'enregistreur intégré à Android : il redémarre toutes les 3 minutes (l'enregistrement suivant démarre juste avant, l'image continue) et la latence est un peu plus élevée que des outils dédiés. *Prévu : l'image par le programme de Thor Mirror sur la console.*
 - Contrôle : un doigt (pas encore de pincement), touches du clavier, clavier comme manette (F6) ; une vraie manette branchée au PC n'est pas encore gérée.
 - Vidéos (`F10`) : avec les deux écrans, une vidéo par écran. Le son a besoin de la capture de lecture d'Android 13 (comme *Son : PC*).
+- Fichiers (`F12`) : seulement le stockage partagé (mémoire interne, carte SD), comme un gestionnaire de fichiers ; les fichiers cachés ne sont pas affichés ; rien n'est supprimé sur la console depuis le PC.
 - La mise à jour intégrée a besoin que le dépôt GitHub soit public, et marche avec la version installée (la version zip ouvre la page de téléchargement).
 
 Le [journal des versions](CHANGELOG.md) détaille les changements.

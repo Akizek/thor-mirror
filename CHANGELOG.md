@@ -2,6 +2,16 @@
 
 All notable changes to Thor Mirror. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-12-16
+
+### Added
+- **File transfer** (`F12` or *Files* in the toolbar, while mirroring): a panel, like the *Apps* one, that can be moved by its title.
+  - **Send files to the console**: the Windows file picker (several files at once); the files go into the folder shown in the panel, *Download* (`/sdcard/Download`) at first. The console's apps (gallery, file managers) see them right away.
+  - **Browse the console**: *Download*, *Internal storage* and each *SD card*, folders first, sizes shown, *Up* (`Backspace`) and *Read again* (`F5`).
+  - **Get files from the console**: click a file, or the arrow on the right of a file or a whole folder: it is copied to `Downloads\Thor Mirror` on the PC (*PC folder* opens it).
+  - **Progress**: each transfer shows a bar, its % and its speed, and can be stopped; *Stop all* when several wait. Transfers go one after the other and keep going when the panel is closed: the *Files* button then shows the %. A short message says when a file arrived. A file is never overwritten (`name (2).ext`), and a stopped or failed transfer leaves no half file behind.
+  - It uses adb's own transfer protocol (the one behind `adb push` / `adb pull`), spoken directly to the adb server: exact progress, works over USB and Wi-Fi, no extra program started per file. Drag and drop is still not used.
+
 ## [0.10.1] - 2026-12-11
 
 ### Fixed
