@@ -31,7 +31,7 @@ import threading
 import time
 
 APP = "Thor Mirror"
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 
 # Folder of the program: next to ThorMirror.exe, or next to this script.
 FROZEN = getattr(sys, "frozen", False)
@@ -176,6 +176,440 @@ def adb_host(request, timeout=3):
             return exactly(sock, length).decode("utf-8", "replace")
     except (OSError, ValueError):
         return None
+
+
+# ------------------------------------------------------ file transfer ---
+# Files go through adb's own "sync" protocol (the one behind adb push and
+# adb pull), spoken straight to the adb server's socket: the exact progress
+# is known, a transfer can be stopped, and no adb.exe is started per file.
+
+SYNC_CHUNK = 64 * 1024              # the largest DATA block adb accepts
+CONSOLE_DOWNLOADS = "/sdcard/Download"
+
+
+class SyncError(Exception):
+    pass
+
+
+class AdbSync:
+    """One sync session with a device. Use with "with"."""
+
+    def __init__(self, serial, timeout=60):
+        import socket
+        port = int(os.environ.get("ANDROID_ADB_SERVER_PORT", "5037") or 5037)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        try:
+            self._request(f"host:transport:{serial}")
+            self._request("sync:")
+        except Exception:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _request(self, text):
+        data = text.encode("utf-8")
+        self.sock.sendall(f"{len(data):04x}".encode("ascii") + data)
+        status = self._read(4)
+        if status != b"OKAY":
+            length = int(self._read(4), 16) if status == b"FAIL" else 0
+            raise SyncError(self._read(length).decode("utf-8", "replace") or "refused")
+
+    def _read(self, count):
+        data = bytearray()
+        while len(data) < count:
+            chunk = self.sock.recv(min(count - len(data), 1 << 20))
+            if not chunk:
+                raise SyncError("the connection was closed")
+            data += chunk
+        return bytes(data)
+
+    def _send(self, ident, payload):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        self.sock.sendall(ident + len(payload).to_bytes(4, "little") + payload)
+
+    def _fail(self):
+        length = int.from_bytes(self._read(4), "little")
+        return SyncError(self._read(length).decode("utf-8", "replace"))
+
+    def stat(self, path):
+        """(is_dir, size) or None when the path does not exist (follows links)."""
+        self._send(b"STA2", path)
+        data = self._read(72)
+        if data[:4] != b"STA2":
+            raise SyncError("unexpected answer")
+        if int.from_bytes(data[4:8], "little"):
+            return None
+        mode = int.from_bytes(data[24:28], "little")
+        size = int.from_bytes(data[40:48], "little")
+        return (mode & 0o170000) == 0o040000, size
+
+    def listdir(self, path):
+        """[(name, is_dir, size, mtime)] of a console folder, without "." and
+        "..". A link to a folder (as /sdcard) counts as a folder. The session
+        cannot be used again afterwards (adb's DONE has no fixed length for
+        every version): a new AdbSync is needed."""
+        self._send(b"LIS2", path.rstrip("/") + "/")
+        entries = []
+        while True:
+            ident = self._read(4)
+            if ident == b"DONE":
+                break
+            if ident == b"FAIL":
+                raise self._fail()
+            if ident != b"DNT2":
+                raise SyncError("unexpected answer")
+            head = self._read(72)
+            length = int.from_bytes(head[68:72], "little")
+            name = self._read(length).decode("utf-8", "replace")
+            if name in (".", "..") or int.from_bytes(head[0:4], "little"):
+                continue
+            kind = int.from_bytes(head[20:24], "little") & 0o170000
+            size = int.from_bytes(head[36:44], "little")
+            mtime = int.from_bytes(head[52:60], "little", signed=True)
+            entries.append([name, kind == 0o040000, size, mtime, kind == 0o120000])
+        return entries
+
+    def push(self, local, remote, progress, stopped):
+        """Sends a PC file to the console. progress(bytes) after each block;
+        stopped() -> True ends the transfer (SyncError "stopped")."""
+        mtime = int(os.path.getmtime(local))
+        self._send(b"SEND", f"{remote},{0o100644}")
+        with open(local, "rb") as fh:
+            while True:
+                if stopped():
+                    raise SyncError("stopped")
+                block = fh.read(SYNC_CHUNK)
+                if not block:
+                    break
+                self._send(b"DATA", block)
+                progress(len(block))
+        self.sock.sendall(b"DONE" + mtime.to_bytes(4, "little"))
+        status = self._read(4)
+        if status == b"FAIL":
+            raise self._fail()
+        self._read(4)
+        if status != b"OKAY":
+            raise SyncError("unexpected answer")
+
+    def pull(self, remote, fh, progress, stopped):
+        """Writes a console file into the open file fh."""
+        self._send(b"RECV", remote)
+        while True:
+            if stopped():
+                raise SyncError("stopped")
+            ident = self._read(4)
+            if ident == b"DONE":
+                self._read(4)
+                return
+            if ident == b"FAIL":
+                raise self._fail()
+            if ident != b"DATA":
+                raise SyncError("unexpected answer")
+            length = int.from_bytes(self._read(4), "little")
+            block = self._read(length)
+            fh.write(block)
+            progress(len(block))
+
+
+def console_listdir(serial, path):
+    """[(name, is_dir, size, mtime)] of a console folder (see AdbSync.listdir)."""
+    with AdbSync(serial) as sync:
+        entries = sync.listdir(path)
+    links = [e for e in entries if e[4]]
+    if links:
+        with AdbSync(serial) as sync:       # where do the links lead?
+            for entry in links:
+                try:
+                    info = sync.stat(path.rstrip("/") + "/" + entry[0])
+                except SyncError:
+                    info = None
+                if info:
+                    entry[1], entry[2] = info
+    return [tuple(e[:4]) for e in entries]
+
+
+def shell_quote(text):
+    """The text as one word for the console's shell."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def pc_downloads_folder():
+    """Where files from the console go: Downloads\\Thor Mirror."""
+    folder = os.path.join(os.path.expanduser("~"), "Downloads")
+    if os.name == "nt":
+        try:                                # the real Downloads, even if moved
+            import ctypes
+            import ctypes.wintypes
+            import uuid
+            guid = uuid.UUID("374DE290-123F-4565-9164-39C4925E467B")
+            path = ctypes.c_wchar_p()
+            got = ctypes.windll.shell32.SHGetKnownFolderPath(
+                ctypes.byref(ctypes.c_buffer(guid.bytes_le, 16)), 0, None,
+                ctypes.byref(path))
+            if got == 0 and path.value:
+                folder = path.value
+            ctypes.windll.ole32.CoTaskMemFree(path)
+        except Exception:
+            pass
+    if not os.path.isdir(folder):
+        folder = HERE
+    folder = os.path.join(folder, "Thor Mirror")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def free_name(name, taken):
+    """name, or "name (2).ext", "name (3).ext"... the first one not taken(name)."""
+    if not taken(name):
+        return name
+    stem, ext = os.path.splitext(name)
+    if stem.endswith(".tar"):               # keep "x.tar.gz" together
+        stem, ext = stem[:-4], ".tar" + ext
+    for n in range(2, 1000):
+        candidate = f"{stem} ({n}){ext}"
+        if not taken(candidate):
+            return candidate
+    return f"{stem} ({int(time.time())}){ext}"
+
+
+def safe_pc_name(name):
+    """A console file name that Windows accepts."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
+    if name.split(".")[0].upper() in ("CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                                      *(f"LPT{i}" for i in range(1, 10))):
+        name = "_" + name
+    return name or "file"
+
+
+def pick_pc_files(owner=None):
+    """The Windows "Open" dialog, several files allowed: [paths] ([] if cancelled)."""
+    if os.name == "nt":
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class OPENFILENAMEW(ctypes.Structure):
+            _fields_ = [("lStructSize", wt.DWORD), ("hwndOwner", wt.HWND),
+                        ("hInstance", wt.HINSTANCE), ("lpstrFilter", wt.LPCWSTR),
+                        ("lpstrCustomFilter", wt.LPWSTR), ("nMaxCustFilter", wt.DWORD),
+                        ("nFilterIndex", wt.DWORD), ("lpstrFile", wt.LPWSTR),
+                        ("nMaxFile", wt.DWORD), ("lpstrFileTitle", wt.LPWSTR),
+                        ("nMaxFileTitle", wt.DWORD), ("lpstrInitialDir", wt.LPCWSTR),
+                        ("lpstrTitle", wt.LPCWSTR), ("Flags", wt.DWORD),
+                        ("nFileOffset", wt.WORD), ("nFileExtension", wt.WORD),
+                        ("lpstrDefExt", wt.LPCWSTR), ("lCustData", wt.LPARAM),
+                        ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", wt.LPCWSTR),
+                        ("pvReserved", ctypes.c_void_p), ("dwReserved", wt.DWORD),
+                        ("FlagsEx", wt.DWORD)]
+        size = 1 << 16
+        buffer = ctypes.create_unicode_buffer(size)
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.hwndOwner = owner
+        filters = ctypes.create_unicode_buffer("All files\0*.*\0\0")
+        ofn.lpstrFilter = ctypes.cast(filters, wt.LPCWSTR)
+        ofn.lpstrFile = ctypes.cast(buffer, wt.LPWSTR)
+        ofn.nMaxFile = size
+        ofn.lpstrTitle = "Send files to the console"
+        # EXPLORER | ALLOWMULTISELECT | FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
+        ofn.Flags = 0x80000 | 0x200 | 0x1000 | 0x800 | 0x8
+        if not ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+            return []
+        parts = buffer[:].split("\0")
+        parts = parts[:parts.index("")] if "" in parts else parts
+        if len(parts) == 1:
+            return parts
+        return [os.path.join(parts[0], name) for name in parts[1:]]
+    try:
+        import importlib                    # (hidden from PyInstaller: not on Windows)
+        tkinter = importlib.import_module("tkinter")
+        filedialog = importlib.import_module("tkinter.filedialog")
+        root = tkinter.Tk()
+        root.withdraw()
+        paths = filedialog.askopenfilenames(title="Send files to the console")
+        root.destroy()
+        return list(paths)
+    except Exception as exc:
+        log(f"File dialog: {exc}")
+        return []
+
+
+def place_name(label):
+    """Download (the folder's own name), Internal storage, SD card 2..."""
+    if label == "Download":
+        return label
+    words = label.rsplit(" ", 1)
+    if len(words) == 2 and words[1].isdigit():
+        return f"{tr(words[0])} {words[1]}"
+    return tr(label)
+
+
+def size_text(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return ""
+
+
+class Transfers:
+    """The file transfers, one after the other in a background thread.
+    Each job: {"kind": "send"/"get", "name", "total", "done", "state",
+    "error", "speed"...}; state: waiting, running, done, error, stopped."""
+
+    def __init__(self, changed):
+        self.jobs = []
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.changed = changed              # called when something moved
+        self.thread = None
+        self.cancel_all = False
+
+    def add(self, job):
+        job.update(done=0, state="waiting", error="", speed=0.0, stop=False)
+        with self.lock:
+            # finished jobs leave the list after a while
+            self.jobs = [j for j in self.jobs if j["state"] in ("waiting", "running")
+                         or time.monotonic() - j.get("ended", 0) < 20][-30:]
+            self.jobs.append(job)
+        if self.thread is None or not self.thread.is_alive():
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+        self.wake.set()
+        self.changed()
+
+    def busy(self):
+        return any(j["state"] in ("waiting", "running") for j in self.jobs)
+
+    def progress(self):
+        """(done, total) of the jobs not finished, or None."""
+        active = [j for j in self.jobs if j["state"] in ("waiting", "running")]
+        if not active:
+            return None
+        return sum(j["done"] for j in active), sum(j["total"] for j in active)
+
+    def stop(self, job=None):
+        for j in ([job] if job else list(self.jobs)):
+            if j["state"] in ("waiting", "running"):
+                j["stop"] = True
+                if j["state"] == "waiting":
+                    j["state"], j["ended"] = "stopped", time.monotonic()
+        self.changed()
+
+    def _run(self):
+        while True:
+            job = next((j for j in self.jobs if j["state"] == "waiting"), None)
+            if job is None:
+                self.wake.clear()
+                if not self.wake.wait(30):
+                    return
+                continue
+            job["state"] = "running"
+            job["started"] = time.monotonic()
+            self.changed()
+            try:
+                (self._send if job["kind"] == "send" else self._get)(job)
+                job["state"] = "done"
+                log(f"Files: {job['kind']} {job['name']} done ({job['done']} bytes in "
+                    f"{time.monotonic() - job['started']:.1f} s)")
+            except Exception as exc:
+                if job["stop"]:
+                    job["state"] = "stopped"
+                    log(f"Files: {job['kind']} {job['name']} stopped")
+                else:
+                    job["state"], job["error"] = "error", str(exc) or type(exc).__name__
+                    log(f"Files: {job['kind']} {job['name']} failed: {job['error']}")
+            job["ended"] = time.monotonic()
+            self.changed()
+
+    def _counter(self, job):
+        last = [time.monotonic(), 0]
+
+        def progress(count):
+            job["done"] += count
+            now = time.monotonic()
+            if now - last[0] >= 0.25:
+                job["speed"] = (job["done"] - last[1]) / (now - last[0])
+                last[0], last[1] = now, job["done"]
+                self.changed()
+        return progress
+
+    def _send(self, job):
+        """PC -> console: one file into the console folder job["folder"]."""
+        progress, stopped = self._counter(job), (lambda: job["stop"])
+        with AdbSync(job["serial"]) as sync:
+            name = free_name(job["name"], lambda n: sync.stat(f"{job['folder']}/{n}") is not None)
+            remote = f"{job['folder']}/{name}"
+            job["name"] = name
+            try:
+                sync.push(job["local"], remote, progress, stopped)
+            except Exception:
+                # the end of a cut file stays on the console: remove it
+                adb("-s", job["serial"], "shell", f"rm -f {shell_quote(remote)}", timeout=10)
+                raise
+        # so that the console's apps (gallery, file managers) see it at once
+        adb("-s", job["serial"], "shell",
+            "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "
+            + shell_quote("file://" + remote), timeout=10)
+
+    def _get(self, job):
+        """Console -> PC: a file, or a whole folder, into job["folder"] on the PC."""
+        progress, stopped = self._counter(job), (lambda: job["stop"])
+        target_dir = job["folder"]
+        name = free_name(safe_pc_name(job["name"]),
+                         lambda n: os.path.exists(os.path.join(target_dir, n)))
+        job["name"] = name
+        target = os.path.join(target_dir, name)
+        if not job.get("is_dir"):
+            with AdbSync(job["serial"]) as sync:
+                self._pull_file(sync, job["remote"], target, progress, stopped)
+            job["saved"] = target
+            return
+        files = []                          # (console path, PC path)
+
+        def walk(remote, local):
+            os.makedirs(local, exist_ok=True)
+            for entry, is_dir, size, _ in console_listdir(job["serial"], remote):
+                if stopped():
+                    raise SyncError("stopped")
+                child = os.path.join(local, safe_pc_name(entry))
+                if is_dir:
+                    walk(f"{remote}/{entry}", child)
+                else:
+                    files.append((f"{remote}/{entry}", child))
+                    job["total"] += size
+        job["total"] = 0
+        walk(job["remote"], target)
+        job["saved"] = target
+        self.changed()
+        with AdbSync(job["serial"]) as sync:
+            for remote, local in files:
+                self._pull_file(sync, remote, local, progress, stopped)
+
+    @staticmethod
+    def _pull_file(sync, remote, target, progress, stopped):
+        part = target + ".part"
+        try:
+            with open(part, "wb") as fh:
+                sync.pull(remote, fh, progress, stopped)
+            os.replace(part, target)
+        except BaseException:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
 
 
 def list_devices():
@@ -2401,6 +2835,35 @@ FR = {
     "No game found: try All.": "Aucun jeu trouvé : essaie Tout.",
     "Nothing found.": "Rien trouvé.",
     "No app found.": "Aucune appli trouvée.",
+    "Files": "Fichiers",
+    "Send files to the console": "Envoyer des fichiers",
+    "PC folder": "Dossier du PC",
+    "Choose files on the PC: they go into the folder shown below":
+        "Choisis des fichiers sur le PC : ils vont dans le dossier affiché en dessous",
+    "Files from the console go to Downloads\\Thor Mirror":
+        "Les fichiers de la console arrivent dans Téléchargements\\Thor Mirror",
+    "Internal storage": "Mémoire interne",
+    "SD card": "Carte SD",
+    "Parent folder (Backspace)": "Dossier parent (Retour arrière)",
+    "Read again (F5)": "Relire (F5)",
+    "Reading the console's files": "Lecture des fichiers de la console",
+    "Empty folder": "Dossier vide",
+    "Cannot read this folder.": "Impossible de lire ce dossier.",
+    "Copy to the PC (Downloads\\Thor Mirror)": "Copier sur le PC (Téléchargements\\Thor Mirror)",
+    "Click to copy it to the PC": "Clique pour le copier sur le PC",
+    "Transfers": "Transferts",
+    "Stop all": "Tout arrêter",
+    "Stop": "Arrêter",
+    "Waiting": "En attente",
+    "Done": "Terminé",
+    "Stopped": "Arrêté",
+    "Failed": "Échec",
+    "Sent to the console: {name} ({where})": "Envoyé sur la console : {name} ({where})",
+    "Saved on the PC: Downloads\\Thor Mirror\\{name}":
+        "Enregistré sur le PC : Téléchargements\\Thor Mirror\\{name}",
+    "Transfer failed: {name}": "Échec du transfert : {name}",
+    "Send files to the console, get files from it (F12)":
+        "Envoyer des fichiers sur la console, en récupérer (F12)",
 }
 
 # Help panel, one list per language
@@ -2423,6 +2886,7 @@ HELP = {
         "F9                screenshot   (Videos\\Thor Mirror)",
         "F10               start / stop a video recording (with sound)",
         "F8                apps of the console: open a game",
+        "F12               files: send to the console / get from it",
         "F6                keyboard as a gamepad (keys: menu > More settings)",
         "F11 or double click    full screen",
         "Esc               back to the menu",
@@ -2450,6 +2914,7 @@ HELP = {
         "F9                capture d'écran   (Vidéos\\Thor Mirror)",
         "F10               démarrer / arrêter une vidéo (avec le son)",
         "F8                applis de la console : ouvrir un jeu",
+        "F12               fichiers : envoyer sur la console / récupérer",
         "F6                clavier comme manette (touches : menu > Plus de réglages)",
         "F11 ou double-clic    plein écran",
         "Échap             retour au menu",
@@ -2729,7 +3194,7 @@ PAD_DEFAULTS = {name: scan for name, _, _, scan in PAD_ACTIONS}
 PAD_LABELS = {name: label for name, label, _, _ in PAD_ACTIONS}
 # keys Thor Mirror keeps for itself (they never reach the console)
 PAD_RESERVED = (pygame.K_ESCAPE, pygame.K_F6, pygame.K_F7, pygame.K_F8, pygame.K_F9, pygame.K_F10,
-                pygame.K_F11)
+                pygame.K_F11, pygame.K_F12)
 
 # Names of keys by scancode (USB HID numbers), as on a QWERTY keyboard
 SCAN_NAMES = {**{4 + i: chr(65 + i) for i in range(26)},
@@ -2998,6 +3463,15 @@ def _icon_paint(name, s, color):
         line((12, 3.5), (12, 15))
         line((7, 10.5), (12, 15.5), (17, 10.5))
         line((4, 15.5), (4, 20), (20, 20), (20, 15.5))
+    elif name == "upload":
+        line((12, 15.5), (12, 4))
+        line((7, 8.5), (12, 3.5), (17, 8.5))
+        line((4, 15.5), (4, 20), (20, 20), (20, 15.5))
+    elif name == "up":
+        line((6, 14.5), (12, 8.5), (18, 14.5))
+    elif name == "file":
+        line((6, 3), (14, 3), (19, 8), (19, 21), (6, 21), closed=True)
+        line((14, 3), (14, 8), (19, 8))
     elif name == "sliders":
         line((4, 7), (20, 7))
         line((4, 12), (20, 12))
@@ -3413,6 +3887,17 @@ class Mirror:
         self.apps_pos = None            # where the panel was dragged
         self.apps_drag = None
         self.apps_header = pygame.Rect(0, 0, 0, 0)
+        # file transfer panel (F12)
+        self.files_open = False
+        self.files_path = CONSOLE_DOWNLOADS
+        self.files_ask = None
+        self.files_entries = []
+        self.files_places = []
+        self.files_listed = None        # (serial, folder) of the list shown
+        self.files_loading = False
+        self.files_error = ""
+        self.files_scroll = 0.0
+        self.transfers = Transfers(lambda: setattr(self, "dirty", True))
         self.busy = ""                  # long task running (build, list)
 
         make_dpi_aware()
@@ -3887,6 +4372,7 @@ class Mirror:
     def go_home(self):
         self.pad_release_all()
         self.apps_open = False
+        self.files_open = False
         self.uncool_now()
         self.home_since = self.fade_since = time.monotonic()
         self.toast_text = ""
@@ -4202,6 +4688,7 @@ class Mirror:
         if self.state != "mirror" or not self.serial:
             self.toast("Start mirroring first")
             return
+        self.files_open = False
         self.apps_open = True
         self.apps_scroll = 0.0
         self.apps_query = ""
@@ -4433,6 +4920,370 @@ class Mirror:
     def set_apps_target(self, screen):
         self.apps_target = screen
         self.settings["apps_screen"] = screen
+
+    # -- files: send to / get from the console (F12) ------------------------
+
+    def open_files(self):
+        if self.state != "mirror" or not self.serial:
+            self.toast("Start mirroring first")
+            return
+        self.apps_open = False
+        self.files_open = True
+        self.dropdown = None
+        if self.files_listed != (self.serial, self.files_path) or self.files_error:
+            self.files_go(self.files_path)
+        self.dirty = True
+
+    def close_files(self):
+        self.files_open = False
+        self.dirty = True
+
+    def toggle_files(self):
+        self.close_files() if self.files_open else self.open_files()
+
+    def files_go(self, path):
+        """Shows a console folder in the panel (read in the background)."""
+        self.files_path = path.rstrip("/") or "/"
+        self.files_scroll = 0.0
+        self.files_loading = True
+        self.files_error = ""
+        self.dirty = True
+        serial, wanted = self.serial, self.files_path
+        self.files_ask = wanted
+
+        def work():
+            try:
+                places = [("Download", CONSOLE_DOWNLOADS), ("Internal storage", "/sdcard")]
+                try:                        # memory cards: /storage/XXXX-XXXX
+                    cards = [name for name, is_dir, _, _ in console_listdir(serial, "/storage")
+                             if is_dir and name not in ("emulated", "self")]
+                except Exception:
+                    cards = []
+                for i, name in enumerate(sorted(cards)):
+                    label = "SD card" if len(cards) == 1 else f"SD card {i + 1}"
+                    places.append((label, f"/storage/{name}"))
+                self.files_places = places
+                entries = [e for e in console_listdir(serial, wanted) if not e[0].startswith(".")]
+                entries.sort(key=lambda e: (not e[1], e[0].lower()))
+                if self.files_ask == wanted:
+                    self.files_entries = entries
+                    self.files_listed = (serial, wanted)
+            except Exception as exc:
+                log(f"Files: cannot read {wanted}: {exc}")
+                if self.files_ask == wanted:
+                    self.files_entries = []
+                    self.files_error = "Cannot read this folder."
+                    self.files_listed = None
+            finally:
+                if self.files_ask == wanted:
+                    self.files_loading = False
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def files_root(self):
+        """The place (Download, Internal storage, SD card) the folder is in."""
+        best = None
+        for label, path in self.files_places or [("Download", CONSOLE_DOWNLOADS),
+                                                 ("Internal storage", "/sdcard")]:
+            if self.files_path == path or self.files_path.startswith(path + "/"):
+                if best is None or len(path) > len(best[1]):
+                    best = (label, path)
+        return best
+
+    def files_up(self):
+        root = self.files_root()
+        if root and root[1] == self.files_path:
+            if root[1] == CONSOLE_DOWNLOADS:
+                self.files_go("/sdcard")
+            return
+        self.files_go(self.files_path.rsplit("/", 1)[0] or "/")
+
+    def files_can_go_up(self):
+        root = self.files_root()
+        return not (root and root[1] == self.files_path and root[1] != CONSOLE_DOWNLOADS)
+
+    def files_key(self, event):
+        if event.key == pygame.K_ESCAPE or event.key == pygame.K_F12:
+            self.close_files()
+        elif event.key == pygame.K_BACKSPACE and self.files_can_go_up():
+            self.files_up()
+        elif event.key == pygame.K_F5:
+            self.files_go(self.files_path)
+        self.dirty = True
+
+    def send_files(self):
+        """PC -> console: the Windows file picker, then the files go into the
+        folder shown in the panel (Download by default)."""
+        if not self.serial:
+            self.toast("Start mirroring first")
+            return
+        if self.fullscreen:                 # the picker cannot show over full screen
+            self.toggle_fullscreen()
+        owner = None
+        try:
+            owner = pygame.display.get_wm_info().get("window")
+        except Exception:
+            pass
+        self.pad_release_all()
+        paths = pick_pc_files(owner)
+        self.last_motion = time.monotonic()
+        folder = self.files_path if self.files_open else CONSOLE_DOWNLOADS
+        for path in paths:
+            if not os.path.isfile(path):
+                continue
+            self.transfers.add({"kind": "send", "serial": self.serial, "local": path,
+                                "name": os.path.basename(path), "folder": folder,
+                                "total": os.path.getsize(path)})
+        if paths:
+            log(f"Files: sending {len(paths)} file(s) to {folder}")
+        self.dirty = True
+
+    def get_file(self, entry):
+        """Console -> PC: a file or a folder into Downloads\\Thor Mirror."""
+        name, is_dir, size, _ = entry
+        remote = f"{self.files_path.rstrip('/')}/{name}"
+        self.transfers.add({"kind": "get", "serial": self.serial, "remote": remote,
+                            "name": name, "is_dir": is_dir, "total": 0 if is_dir else size,
+                            "folder": pc_downloads_folder()})
+        log(f"Files: getting {remote}")
+
+    def open_pc_downloads(self):
+        self.open_path(pc_downloads_folder())
+
+    def check_transfers(self):
+        """A message when a transfer ends; the console folder shown is read
+        again when files arrived in it."""
+        for job in self.transfers.jobs:
+            if job.get("told") or job["state"] in ("waiting", "running"):
+                continue
+            job["told"] = True
+            if job["state"] == "done" and job["kind"] == "send":
+                where = job["folder"].replace("/sdcard/", "").replace("/storage/", "")
+                self.toast(tr("Sent to the console: {name} ({where})").format(
+                    name=job["name"], where=where), 4)
+                if self.files_open and self.files_path == job["folder"] \
+                        and not self.transfers.busy():
+                    self.files_go(self.files_path)
+            elif job["state"] == "done":
+                self.toast(tr("Saved on the PC: Downloads\\Thor Mirror\\{name}").format(
+                    name=job["name"]), 4)
+            elif job["state"] == "error":
+                self.toast(tr("Transfer failed: {name}").format(name=job["name"]), 5)
+
+    def draw_files(self, mouse):
+        """The console's files: send files from the PC, get files to the PC."""
+        win_w, win_h = self.window.get_size()
+        win = self.window
+        held = pygame.mouse.get_pressed()[0]
+        self.tips = []
+        width, height = min(640, win_w - 20), min(win_h - 20, 900)
+        if self.apps_pos is None:
+            self.apps_pos = (win_w - width - 12, (win_h - height) // 2)
+        x = int(min(max(0, self.apps_pos[0]), win_w - width))
+        y = int(min(max(0, self.apps_pos[1]), win_h - 60))
+        self.apps_pos = (x, y)
+        panel = pygame.Rect(x, y, width, height)
+        shadow = pygame.Surface((width + 24, height + 24), pygame.SRCALPHA)
+        round_rect(shadow, (0, 0, 0, 110), shadow.get_rect(), border_radius=24)
+        win.blit(shadow, (x - 12, y - 6))
+        round_rect(win, (24, 24, 30), panel, border_radius=16)
+        round_rect(win, (78, 78, 94), panel, width=1, border_radius=16)
+        self.apps_header = pygame.Rect(x, y, width - 64, 62)
+        grip = self.apps_header.collidepoint(mouse) or self.apps_drag is not None
+        for gx in (0, 6):
+            for gy in (0, 6, 12):
+                aa_circle(win, ACCENT if grip else (90, 90, 104), (x + 16 + gx, y + 25 + gy), 2)
+        blit_icon(win, "folder", (x + 50, y + 36), 26, ACCENT)
+        win.blit(self.title_font.render(tr("Files"), True, TEXT), (x + 74, y + 14))
+        if grip:
+            self.add_tip(self.apps_header, tr("Drag to move the panel"))
+        buttons = []
+        close = Button((x + width - 56, y + 14, 42, 42), "", self.close_files, kind="small",
+                       key="files:close", icon="close")
+        buttons.append(close)
+        # send / open the PC folder
+        bar_y = y + 70
+        half = (width - 50) // 2
+        buttons.append(Button((x + 20, bar_y, half + 40, 44), tr("Send files to the console"),
+                              self.send_files, kind="go", key="files:send", icon="upload",
+                              tip=tr("Choose files on the PC: they go into the folder shown "
+                                     "below")))
+        buttons.append(Button((x + 30 + half + 40, bar_y, width - 50 - half - 40, 44),
+                              tr("PC folder"), self.open_pc_downloads, key="files:pc",
+                              icon="folder",
+                              tip=tr("Files from the console go to Downloads\\Thor Mirror")))
+        for button in buttons:
+            button.draw(win, self.small, mouse, self.anim, self.ripples, held)
+            if button.tip:
+                self.add_tip(button.rect, button.tip)
+        bar_y += 54
+        # places: Download, Internal storage, SD card
+        places = self.files_places or [("Download", CONSOLE_DOWNLOADS),
+                                       ("Internal storage", "/sdcard")]
+        root = self.files_root()
+        buttons += self.segmented(win, "files_place", (x + 20, bar_y, width - 40, 42), [
+            (place_name(label), (lambda p=path: self.files_go(p)),
+             root is not None and root[1] == path)
+            for label, path in places[:4]], mouse, held)
+        bar_y += 52
+        # where we are: Up, the path, Refresh
+        up_ok = self.files_can_go_up()
+        up = Button((x + 20, bar_y, 42, 38), "", self.files_up, kind="small", key="files:up",
+                    icon="up", enabled=up_ok, tip=tr("Parent folder (Backspace)"))
+        refresh = Button((x + width - 62, bar_y, 42, 38), "",
+                         lambda: self.files_go(self.files_path), kind="small",
+                         key="files:refresh", icon="update", tip=tr("Read again (F5)"))
+        for button in (up, refresh):
+            button.draw(win, self.small, mouse, self.anim, self.ripples, held)
+            self.add_tip(button.rect, button.tip)
+        buttons += [up, refresh]
+        shown = self.files_path
+        if root:
+            shown = place_name(root[0]) + shown[len(root[1]):].replace("/", "  ›  ")
+        path_w = width - 156
+        if self.small.size(shown)[0] > path_w:
+            while len(shown) > 1 and self.small.size("…" + shown)[0] > path_w:
+                shown = shown[1:]
+            shown = "…" + shown
+        label = self.small.render(shown, True, TEXT)
+        win.blit(label, (x + 74, bar_y + 19 - label.get_height() // 2))
+        bar_y += 46
+        # transfers, at the bottom
+        jobs = [j for j in self.transfers.jobs if j["state"] in ("waiting", "running")
+                or time.monotonic() - j.get("ended", 0) < 12]
+        jobs = sorted(jobs, key=lambda j: j["state"] not in ("running", "waiting"))[:4]
+        jobs_h = (34 + 46 * len(jobs)) if jobs else 0
+        bottom = y + height - 14 - jobs_h
+        if jobs:
+            self.draw_transfers(jobs, pygame.Rect(x + 14, bottom + 6, width - 28, jobs_h - 6),
+                                mouse, held, buttons)
+            self.anim.moving = True
+        # the folder's files
+        area = pygame.Rect(x + 12, bar_y, width - 24, bottom - bar_y)
+        round_rect(win, (30, 30, 38), area, border_radius=12)
+        if self.files_loading or self.files_error or not self.files_entries:
+            if self.files_loading:
+                text = tr("Reading the console's files") + "." * (1 + int(time.monotonic() * 2.5) % 3)
+                self.anim.moving = True
+            else:
+                text = tr(self.files_error or "Empty folder")
+            label = self.font.render(text, True, MUTED)
+            win.blit(label, label.get_rect(center=area.center))
+            self.files_draw_end(buttons, mouse, held)
+            return
+        row_h = 46
+        entries = self.files_entries
+        max_scroll = max(0, len(entries) * row_h + 8 - area.h)
+        self.files_scroll = max(0.0, min(self.files_scroll, max_scroll))
+        scroll = self.anim.go("files_scroll", self.files_scroll, 18)
+        clip = win.get_clip()
+        win.set_clip(area)
+        for i, entry in enumerate(entries):
+            name, is_dir, size, mtime = entry
+            row = pygame.Rect(area.x + 6, area.y + 4 + i * row_h - int(scroll), area.w - 12,
+                              row_h - 4)
+            if row.bottom < area.y or row.top > area.bottom:
+                continue
+            hover = row.collidepoint(mouse) and area.collidepoint(mouse)
+            lift = self.anim.go(("hover", f"file:{name}"), 1.0 if hover else 0.0, 18)
+            if lift > 0.02:
+                round_rect(win, mix((30, 30, 38), (58, 58, 72), lift), row, border_radius=9)
+            blit_icon(win, "folder" if is_dir else "file", (row.x + 22, row.centery), 22,
+                      ACCENT if is_dir else MUTED)
+            get_rect = pygame.Rect(row.right - 44, row.y + 3, 40, row.h - 6)
+            info = "" if is_dir else size_text(size)
+            info_s = self.small.render(info, True, MUTED)
+            name_w = row.w - 60 - 54 - info_s.get_width() - 12
+            text = self.label_lines(name, self.small, name_w, 1)[0] if name_w > 20 else ""
+            win.blit(self.small.render(text, True, TEXT), (row.x + 44, row.centery - 11))
+            win.blit(info_s, (get_rect.x - 10 - info_s.get_width(), row.centery - 11))
+            if text.endswith("…") and hover:
+                self.add_tip(row, name)
+            if area.colliderect(row):
+                get = Button(get_rect.clip(area), "", (lambda e=entry: self.get_file(e)),
+                             kind="small", key=f"file:get:{name}", icon="download",
+                             tip=tr("Copy to the PC (Downloads\\Thor Mirror)"))
+                if lift > 0.02 or get_rect.collidepoint(mouse):
+                    get.draw(win, self.small, mouse, self.anim, self.ripples, held)
+                else:
+                    blit_icon(win, "download", get_rect.center, 18, (110, 110, 126))
+                if get_rect.collidepoint(mouse):
+                    self.add_tip(get_rect, get.tip)
+                buttons.append(get)
+                action = (lambda p=f"{self.files_path.rstrip('/')}/{name}": self.files_go(p)) \
+                    if is_dir else (lambda e=entry: self.get_file(e))
+                buttons.append(Button(row.clip(area), "", action, kind="ghost",
+                                      key=f"file:{name}"))
+                if hover and not get_rect.collidepoint(mouse) and not is_dir:
+                    self.add_tip(row, tr("Click to copy it to the PC"))
+        win.set_clip(clip)
+        if max_scroll:
+            total = len(entries) * row_h + 8
+            bar_h = max(30, int(area.h * area.h / total))
+            bar_y2 = area.y + int((area.h - bar_h) * scroll / max_scroll)
+            round_rect(win, (70, 70, 86), (area.right - 5, bar_y2, 4, bar_h), border_radius=2)
+        self.files_draw_end(buttons, mouse, held)
+
+    def files_draw_end(self, buttons, mouse, held):
+        if not held:
+            self.draw_tip(mouse)
+        self.buttons = buttons
+
+    def draw_transfers(self, jobs, rect, mouse, held, buttons):
+        """The transfers under way (and the ones just finished), with a bar."""
+        win = self.window
+        title = self.small.render(tr("Transfers").upper() if LANG == "en" else tr("Transfers"),
+                                  True, MUTED)
+        win.blit(title, (rect.x + 6, rect.y))
+        if sum(j["state"] in ("waiting", "running") for j in jobs) > 1:
+            stop_all = Button((rect.right - 120, rect.y - 4, 120, 28), tr("Stop all"),
+                              self.transfers.stop, kind="small", key="files:stopall")
+            stop_all.draw(win, self.small, mouse, self.anim, self.ripples, held)
+            buttons.append(stop_all)
+        y = rect.y + 30
+        for job in jobs:
+            row = pygame.Rect(rect.x, y, rect.w, 40)
+            round_rect(win, (32, 32, 41), row, border_radius=9)
+            blit_icon(win, "upload" if job["kind"] == "send" else "download",
+                      (row.x + 18, row.centery), 18, ACCENT if job["kind"] == "send" else WIFI)
+            state = job["state"]
+            total = max(1, job["total"])
+            part = min(1.0, job["done"] / total)
+            if state == "running":
+                speed = job.get("speed", 0)
+                status = f"{int(part * 100)}%" + (f"  ·  {size_text(speed)}/s" if speed else "")
+                color = TEXT
+            elif state == "waiting":
+                status, color = tr("Waiting"), MUTED
+            elif state == "done":
+                status, color, part = tr("Done"), GOOD, 1.0
+            elif state == "stopped":
+                status, color = tr("Stopped"), MUTED
+            else:
+                status, color = tr("Failed"), BAD
+            status_s = self.small.render(status, True, color)
+            right = row.right - (44 if state in ("waiting", "running") else 10)
+            name_w = right - status_s.get_width() - 16 - (row.x + 36)
+            text = self.label_lines(job["name"], self.small, max(30, name_w), 1)[0]
+            win.blit(self.small.render(text, True, TEXT), (row.x + 36, row.y + 5))
+            win.blit(status_s, (right - status_s.get_width(), row.y + 5))
+            if state == "error" and row.collidepoint(mouse):
+                self.add_tip(row, job["error"])
+            bar = pygame.Rect(row.x + 36, row.bottom - 9, right - row.x - 36, 4)
+            round_rect(win, (54, 54, 66), bar, border_radius=2)
+            shown = self.anim.go(("xfer", id(job)), part, 10)
+            if shown > 0.005:
+                fill = bar.copy()
+                fill.w = max(4, int(bar.w * shown))
+                round_rect(win, GOOD if state == "done" else
+                           (BAD if state == "error" else ACCENT), fill, border_radius=2)
+            if state in ("waiting", "running"):
+                stop = Button((row.right - 38, row.y + 5, 30, 30), "",
+                              (lambda j=job: self.transfers.stop(j)), kind="small",
+                              key=f"xfer:stop:{id(job)}", icon="close", tip=tr("Stop"))
+                stop.draw(win, self.small, mouse, self.anim, self.ripples, held)
+                buttons.append(stop)
+            y += 46
 
     # -- screenshots (F9) and videos (F10) --------------------------------
 
@@ -5485,6 +6336,13 @@ class Mirror:
                 if self.stage != "ready":
                     self.set_stage("ready")
 
+    def files_button_text(self):
+        """"Files", or the progress of the transfers: "Files 42%"."""
+        progress = self.transfers.progress()
+        if progress and progress[1]:
+            return f"{tr('Files')} {int(100 * progress[0] / progress[1])}%"
+        return tr("Files")
+
     def toolbar_buttons(self, offset=0):
         """Buttons at the top of the picture while mirroring: short labels,
         a colour dot for the colour code, on two rows if the window is narrow."""
@@ -5500,6 +6358,8 @@ class Mirror:
                  (tr("Gamepad") if self.pad_mode else tr("Keyboard"), "pad", False,
                   GOOD if self.pad_mode else None, "t:pad"),
                  (tr("Apps"), self.open_apps, self.apps_open, None, "t:apps"),
+                 (self.files_button_text(), self.toggle_files, self.files_open, None,
+                  "t:files"),
                  (tr("More"), "more", False, None, "t:more"),
                  ("", self.take_screenshot, False, None, "t:shot")]
         if self.is_recording():
@@ -5511,6 +6371,7 @@ class Mirror:
         items.append(("", self.toggle_fullscreen, False, None, "t:full"))
         icons = {"t:menu": "menu", "t:full": "fullscreen", "t:shot": "camera",
                  "t:pad": "gamepad", "t:apps": "grid", "t:more": "sliders",
+                 "t:files": "folder",
                  "t:rec": "stop" if self.is_recording() else "record"}
         tips = {"t:shot": tr("Screenshot (F9)"),
                 "t:rec": tr("Stop the video (F10)") if self.is_recording()
@@ -5518,7 +6379,8 @@ class Mirror:
                 "t:full": (tr("Window") if self.fullscreen else tr("Full screen")) + " (F11)",
                 "t:menu": "Esc", "t:more": tr("Refresh rate, sound, control, console screen..."),
                 "t:pad": tr("Play with the keyboard as a gamepad (F6)"),
-                "t:apps": tr("Open a game or an app of the console (F8)")}
+                "t:apps": tr("Open a game or an app of the console (F8)"),
+                "t:files": tr("Send files to the console, get files from it (F12)")}
         gap, height = 8, 40
         widths = [(48 if not text else
                    max(96, self.small.size(text)[0] + (38 if dot else 26)
@@ -6004,6 +6866,10 @@ class Mirror:
             self.draw_apps(mouse)
         elif self.apps_open:
             self.apps_open = False
+        if self.files_open and self.state == "mirror":
+            self.draw_files(mouse)
+        elif self.files_open:
+            self.files_open = False
         if self.pad_setup:
             self.draw_pad_setup(mouse)
         if self.show_help:
@@ -6501,11 +7367,12 @@ class Mirror:
         return 1 if names == ["bottom"] else 0
 
     def mouse_down(self, event):
-        if self.apps_open and event.button == 1 and not self.pad_setup \
+        panel = self.apps_open or self.files_open
+        if panel and event.button == 1 and not self.pad_setup \
                 and self.apps_header.collidepoint(event.pos):
             self.apps_drag = (event.pos[0] - self.apps_pos[0], event.pos[1] - self.apps_pos[1])
             return
-        if self.apps_open or self.pad_setup:
+        if panel or self.pad_setup:
             if event.button == 1:
                 self.click(event.pos)
             return
@@ -6609,6 +7476,11 @@ class Mirror:
                 self.pad_setup_key(event)
             elif event.type == pygame.KEYDOWN and self.apps_open:
                 self.apps_key(event)
+            elif event.type == pygame.KEYDOWN and self.files_open:
+                self.files_key(event)
+            elif event.type == pygame.MOUSEWHEEL and self.files_open:
+                self.files_scroll -= event.y * 90
+                self.dirty = True
             elif event.type == pygame.MOUSEWHEEL and self.apps_open:
                 self.apps_scroll -= event.y * 90
                 self.dirty = True
@@ -6654,7 +7526,7 @@ class Mirror:
             return True
         if not self.controlling() or event.key in (pygame.K_F11, pygame.K_ESCAPE, pygame.K_F6,
                                                     pygame.K_F7, pygame.K_F8, pygame.K_F9,
-                                                    pygame.K_F10):
+                                                    pygame.K_F10, pygame.K_F12):
             return False
         if self.pad_mode:
             name = self.pad_by_scan().get(event.scancode)
@@ -6696,7 +7568,9 @@ class Mirror:
     def handle_key(self, key):
         """Keyboard shortcuts. Returns False to quit."""
         if key == pygame.K_ESCAPE:
-            if self.dropdown:
+            if self.files_open:
+                self.close_files()
+            elif self.dropdown:
                 self.dropdown = None
                 self.dirty = True
             elif self.show_help:
@@ -6717,6 +7591,8 @@ class Mirror:
             self.set_pad_mode(not self.pad_mode)
         elif key == pygame.K_F8:
             self.close_apps() if self.apps_open else self.open_apps()
+        elif key == pygame.K_F12:
+            self.toggle_files()
         elif key == pygame.K_F9:
             self.take_screenshot()
         elif key == pygame.K_F10:
@@ -6755,6 +7631,7 @@ class Mirror:
                 if not self.handle_events():
                     break
                 self.check_copies()
+                self.check_transfers()
                 if not self.check_updater():
                     break
                 if self.state == "mirror":

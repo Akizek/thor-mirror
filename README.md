@@ -49,6 +49,7 @@ Thor Mirror is a small Windows app with its own menu. It shows the main screen, 
 | 🧊 **60 Hz or 120 Hz** | The console runs at 60 Hz while mirroring (default), so it heats much less, or at 120 Hz for the smoothest picture. Change it any time; its own setting comes back at the end. |
 | 📸 **Screenshots and videos** | `F9` saves a screenshot at the console's own size, `F10` starts / stops a video (.mp4 with the console's sound, full picture quality, almost no extra work). In `Videos\Thor Mirror`. |
 | 🎮 **Apps and keyboard gamepad** | `F8` lists the console's games and apps (with icons) and opens one on the top or bottom screen. `F6` turns the keyboard into a gamepad (WASD stick, arrows D-pad...), every key can be changed. |
+| 📁 **File transfer** | `F12` (or *Files* in the toolbar): send files from the PC to the console (Windows file picker, into *Download* or any folder you open), browse the console's folders (internal storage, SD card) and copy files or whole folders to the PC, with a progress bar. |
 | ⬆️ **Updates inside the app** | When a new version is out, *Update* downloads it, checks it and installs it, then Thor Mirror opens again. Your settings stay. |
 | 🌍 **English or French** | Pick the language at the top of the menu. |
 | 🎨 **Colour code** | Green = USB / cool / good, blue = Wi-Fi, gold = busy or your choice, red = problem. |
@@ -139,6 +140,7 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 | `F9` | Screenshot (in `Videos\Thor Mirror`) |
 | `F10` | Start / stop a video recording (with sound) |
 | `F8` | Apps of the console: open a game |
+| `F12` | Files: send files to the console, get files from it |
 | `F6` | Keyboard as a gamepad, on / off |
 | `F11` / double click | Full screen |
 | `Esc` | Leave full screen, back to the menu, or quit |
@@ -151,11 +153,20 @@ Thor Mirror tells you in its menu when a new version is out on GitHub.
 | `F7` / `T` | Thor view: set up the console's buttons (`T` only with control off) |
 | `H` / `F1` | Help |
 
-With **Control: on**, the keyboard goes to the console, except `F6`, `F7`, `F8`, `F9`, `F10`, `F11` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
+With **Control: on**, the keyboard goes to the console, except `F6`, `F7`, `F8`, `F9`, `F10`, `F11`, `F12` and `Esc`. `Ctrl+V` pastes the PC's clipboard on the console.
 
 ### Gamepad keys
 
-With *Keyboard: Gamepad* (`F6`), any key of the PC can press any button of the console. Open **More settings › Gamepad keys...**, click a button (A, L1, Start, left stick up...), then press the key you want. A key already used by another button swaps with it. **Set them all** asks every button in a row, **Reset** brings the default keys back. The keys are saved in `settings.json` on each PC, so a friend sets up their own keys on their own PC. `F6`–`F11` and `Esc` stay with Thor Mirror.
+With *Keyboard: Gamepad* (`F6`), any key of the PC can press any button of the console. Open **More settings › Gamepad keys...**, click a button (A, L1, Start, left stick up...), then press the key you want. A key already used by another button swaps with it. **Set them all** asks every button in a row, **Reset** brings the default keys back. The keys are saved in `settings.json` on each PC, so a friend sets up their own keys on their own PC. `F6`–`F12` and `Esc` stay with Thor Mirror.
+
+### Files
+
+**`F12`** (or **Files** in the toolbar, while mirroring) opens the files panel:
+
+- **Send files to the console**: pick one or several files on the PC (Windows file picker). They go into the folder shown in the panel: *Download* (`/sdcard/Download`) at first, or any folder you open, for example the ROM folder of an emulator on the SD card.
+- **Get files from the console**: open a folder (*Download*, *Internal storage*, *SD card*), then click a file, or the arrow on the right of a file or a folder, to copy it to the PC in `Downloads\Thor Mirror` (*PC folder* opens it).
+- Each transfer shows a progress bar and its speed, and can be stopped (✕). They go one after the other, keep going when the panel is closed (the *Files* button shows the %), and a file that already exists is never overwritten: the new one gets ` (2)` in its name.
+- Files go through adb's own transfer protocol (the one of `adb push` / `adb pull`), over USB or Wi-Fi. Drag and drop is not used.
 
 ### Clipboard
 
@@ -228,11 +239,12 @@ With **Both screens**, choose the layout **Thor view + buttons**. Thor Mirror dr
 
 If a button of your console does not light up, its name is written to `thor_mirror.log`: open an issue with it, and it will be added.
 
-## Limits (version 0.10)
+## Limits (version 0.11)
 
 - The picture comes from Android's own recorder: it restarts every 3 minutes (the next recording starts just before, so the picture goes on), and latency is a little higher than dedicated tools. *Planned: the picture through Thor Mirror's own program on the console.*
 - Control: one finger (no pinch yet), keyboard keys, keyboard as a gamepad (F6); a real PC gamepad is not supported yet.
 - Videos (`F10`): with both screens, one video per screen. The sound needs Android 13's playback capture (as for *Sound: PC*).
+- Files (`F12`): only the shared storage (internal storage, SD card), as with a file manager; hidden files are not shown; nothing is deleted on the console from the PC.
 - The update inside the app needs the GitHub repository to be public, and works with the installed version (the zip version opens the download page).
 
 See the [changelog](CHANGELOG.md) for what changed in each version.
